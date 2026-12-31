@@ -493,7 +493,7 @@ layout(set=0,binding=2) readonly buffer L { float lo[]; };
 layout(set=0,binding=3) writeonly buffer O { float mixed[]; };
 layout(set=0,binding=4) writeonly buffer W { float wbuf[]; };
 layout(push_constant) uniform PC { int dim; int n_lo; int has_inject; int hc; int M; };
-shared float shv[4][8];
+shared float shv[8][8];
 void main(){
     int ii = int(gl_WorkGroupID.x);
     int m_base = int(gl_WorkGroupID.y) * 8;
@@ -969,7 +969,7 @@ layout(set=0,binding=2) readonly buffer QF { float qf[]; };
 layout(set=0,binding=3) readonly buffer KC { uint kc[]; };
 layout(set=0,binding=4) readonly buffer VC { uint vc[]; };
 layout(push_constant) uniform PC { int pos0; int seq; int slot; int kv_heads; int kv_mul; int head_dim; float scale; };
-shared float sh_dot[2][16][4];
+shared float sh_dot[2][16][8];
 
 float dequant_kc(int base, int sc_w, bool sc_hi, int nb_w, uint nb_sh){
     vec2 sc2 = unpackHalf2x16(kc[base + sc_w]);
@@ -1288,7 +1288,7 @@ layout(set=0,binding=2) readonly buffer L { float lo[]; };
 layout(set=0,binding=3) writeonly buffer O { float mixed[]; };
 layout(set=0,binding=4) writeonly buffer W { float wbuf[]; };
 layout(push_constant) uniform PC { int dim; int n_lo; int has_inject; int hc; int M; };
-shared float shv[4][8];
+shared float shv[8][8];
 void main(){
     int ii = int(gl_WorkGroupID.x);
     int m_base = int(gl_WorkGroupID.y) * 8;

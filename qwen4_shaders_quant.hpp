@@ -129,15 +129,28 @@ static const char* glsl_quant_helpers_unified = R"(
 #define QW_BINDING 2
 #endif
 layout(set=0,binding=QW_BINDING) readonly buffer W { uint wdata[]; };
+uint qw_word(int q) { return wdata[q]; }
+#ifdef QW_CACHE_POOL
+layout(set=0,binding=QW_POOL_BINDING) readonly buffer WPOOL { uint wpool[]; };
+layout(set=0,binding=QW_MAP_BINDING)  readonly buffer CMAP  { int cmap[]; };
+uint qw_word_p(int q) { return wpool[q]; }
+#endif
 
 uint byte_word(const uint z, int i) { return (z >> uint((i & 3) * 8)) & 255u; }
-uint get_byte_w(int b) { return byte_word(wdata[b >> 2], b); }
+uint get_byte_w(int b) { return byte_word(qw_word(b >> 2), b); }
 uint get_u32_w(int b) {
     int q = b >> 2, s = (b & 3) * 8;
-    uint a = wdata[q];
-    return (s == 0) ? a : ((a >> uint(s)) | (wdata[q + 1] << uint(32 - s)));
+    uint a = qw_word(q);
+    return (s == 0) ? a : ((a >> uint(s)) | (qw_word(q + 1) << uint(32 - s)));
 }
-float half_w(int b) { return unpackHalf2x16(get_byte_w(b) | (get_byte_w(b + 1) << 8u)).x; }
+uint get_u16_w(int b) {
+    uint w = qw_word(b >> 2);
+    return ((b & 2) == 0) ? (w & 0xFFFFu) : (w >> 16u);
+}
+float half_w(int b) {
+    uint w = qw_word(b >> 2);
+    return ((b & 2) == 0) ? unpackHalf2x16(w).x : unpackHalf2x16(w).y;
+}
 int int8_w(int b) { int v = int(get_byte_w(b)); return (v >= 128) ? (v - 256) : v; }
 
 void scale_min_k4(int j, int sc_base, out float d, out float m) {
@@ -292,8 +305,7 @@ float dot8_block(int bb, int sub,
     );
 #elif defined(QT_IQ2XS)
     int g = sub >> 2, l = sub & 3;
-    int qoff = bb + 2 + g * 8 + l * 2;
-    uint q = get_byte_w(qoff) | (get_byte_w(qoff + 1) << 8u);
+    uint q = get_u16_w(bb + 2 + g * 8 + l * 2);
     uint sc = get_byte_w(bb + 66 + g);
     float d = half_w(bb) * (0.5 + float((l < 2) ? (sc & 15u) : (sc >> 4u))) * 0.25;
     uvec2 gr = iq_grid[q & 511u];
@@ -331,7 +343,7 @@ float dot8_block(int bb, int sub,
     );
 #elif defined(QT_IQ3XXS)
     int g = sub >> 2, l = sub & 3;
-    uint gi01 = get_u32_w(bb + 2 + g * 8 + l * 2);
+    uint gi01 = get_u16_w(bb + 2 + g * 8 + l * 2);
     uint aux  = get_u32_w(bb + 66 + g * 4);
     float db  = half_w(bb) * (0.5 + float(aux >> 28u)) * 0.5;
     uint ge0  = iq_grid[gi01 & 255u];
@@ -350,7 +362,7 @@ float dot8_block(int bb, int sub,
 #elif defined(QT_IQ3S)
     int g = sub >> 2, l = sub & 3;
     int p = g >> 1;
-    uint qp = get_u32_w(bb + 2 + g * 8 + l * 2);
+    uint qp = get_u16_w(bb + 2 + g * 8 + l * 2);
     uint qh = get_byte_w(bb + 66 + p * 2 + (g & 1));
     uint sn = get_byte_w(bb + 74 + g * 4 + l);
     uint sc = get_byte_w(bb + 106 + p);
@@ -369,14 +381,15 @@ float dot8_block(int bb, int sub,
     );
 #elif defined(QT_IQ4_XS)
     int ib = sub >> 2, h2 = sub & 3;
-    float d = half_w(bb);
-    uint sh = get_byte_w(bb + 2) | (get_byte_w(bb + 3) << 8u);
+    uint w0 = qw_word(bb >> 2);
+    float d = unpackHalf2x16(w0).x;
+    uint sh = w0 >> 16u;
     int ls = (int(get_byte_w(bb + 4 + (ib >> 1)) >> uint((ib & 1) * 4)) & 0xF)
            | (int((sh >> uint(2 * ib)) & 3u) << 4);
     float ds = d * float(ls - 32);
-    int qo = bb + 8 + ib * 16 + (h2 & 1) * 8;
-    uint q0 = get_u32_w(qo);
-    uint q1 = get_u32_w(qo + 4);
+    int qw = (bb + 8 + ib * 16 + (h2 & 1) * 8) >> 2;
+    uint q0 = qw_word(qw);
+    uint q1 = qw_word(qw + 1);
     uint shift = (h2 < 2) ? 0u : 4u;
     q0 >>= shift; q1 >>= shift;
     return ds * (
@@ -390,11 +403,12 @@ float dot8_block(int bb, int sub,
     bool low = h2 < 4;
     float sc_v, mn_v;
     scale_min_k4(2 * g + (low ? 0 : 1), bb + 4, sc_v, mn_v);
-    float ds = half_w(bb) * sc_v;
-    float mm = half_w(bb + 2) * mn_v;
-    int qo = bb + 16 + g * 32 + (h2 & 3) * 8;
-    uint q0 = get_u32_w(qo);
-    uint q1 = get_u32_w(qo + 4);
+    vec2 dm = unpackHalf2x16(qw_word(bb >> 2));
+    float ds = dm.x * sc_v;
+    float mm = dm.y * mn_v;
+    int qw = (bb + 16 + g * 32 + (h2 & 3) * 8) >> 2;
+    uint q0 = qw_word(qw);
+    uint q1 = qw_word(qw + 1);
     uint shift = low ? 0u : 4u;
     q0 >>= shift; q1 >>= shift;
     float qx = float( q0         & 15u) * x0 + float((q0 >>  8u) & 15u) * x1 +
@@ -409,13 +423,16 @@ float dot8_block(int bb, int sub,
     int sc_idx = 2 * g + (low ? 0 : 1);
     float sc_v, mn_v;
     scale_min_k4(sc_idx, bb + 4, sc_v, mn_v);
-    float ds = half_w(bb) * sc_v;
-    float mm = half_w(bb + 2) * mn_v;
+    vec2 dm = unpackHalf2x16(qw_word(bb >> 2));
+    float ds = dm.x * sc_v;
+    float mm = dm.y * mn_v;
     int off = (h2 & 3) * 8;
-    uint q0 = get_u32_w(bb + 48 + g * 32 + off);
-    uint q1 = get_u32_w(bb + 48 + g * 32 + off + 4);
-    uint h0 = get_u32_w(bb + 16 + off);
-    uint h1 = get_u32_w(bb + 16 + off + 4);
+    int qw = (bb + 48 + g * 32 + off) >> 2;
+    int hw = (bb + 16 + off) >> 2;
+    uint q0 = qw_word(qw);
+    uint q1 = qw_word(qw + 1);
+    uint h0 = qw_word(hw);
+    uint h1 = qw_word(hw + 1);
     uint shift = low ? 0u : 4u;
     q0 >>= shift; q1 >>= shift;
     uint bm = 1u << uint(sc_idx);
@@ -488,8 +505,68 @@ float dot8_block(int bb, int sub,
 #endif
 }
 
+#if defined(QT_Q6K)
+// 16 lanes per 256-elem Q6_K block: zero duplicate ql/qh loads, uniform even/odd fast paths
+float dot16_q6k_eval(float d, uint qla, uint qlb, uint qh, uint sc0, uint sc1, int i,
+                     vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+                     float sx0, float sx1, float sx2, float sx3) {
+    int sh = i * 8;
+    float s0 = float(bitfieldExtract(int(sc0), sh,      8));
+    float s1 = float(bitfieldExtract(int(sc0), sh + 16, 8));
+    float s2 = float(bitfieldExtract(int(sc1), sh,      8));
+    float s3 = float(bitfieldExtract(int(sc1), sh + 16, 8));
+    uint v0 = ( qla        & 0x0F0F0F0Fu) | (( qh        & 0x03030303u) << 4u);
+    uint v1 = ( qlb        & 0x0F0F0F0Fu) | (((qh >> 2u) & 0x03030303u) << 4u);
+    uint v2 = ((qla >> 4u) & 0x0F0F0F0Fu) | (((qh >> 4u) & 0x03030303u) << 4u);
+    uint v3 = ((qlb >> 4u) & 0x0F0F0F0Fu) | (((qh >> 6u) & 0x03030303u) << 4u);
+    float d0 = dot(vec4(float(v0 & 63u), float((v0 >> 8u) & 63u), float((v0 >> 16u) & 63u), float((v0 >> 24u) & 63u)), x0) - sx0;
+    float d1 = dot(vec4(float(v1 & 63u), float((v1 >> 8u) & 63u), float((v1 >> 16u) & 63u), float((v1 >> 24u) & 63u)), x1) - sx1;
+    float d2 = dot(vec4(float(v2 & 63u), float((v2 >> 8u) & 63u), float((v2 >> 16u) & 63u), float((v2 >> 24u) & 63u)), x2) - sx2;
+    float d3 = dot(vec4(float(v3 & 63u), float((v3 >> 8u) & 63u), float((v3 >> 16u) & 63u), float((v3 >> 24u) & 63u)), x3) - sx3;
+    return d * (s0 * d0 + s1 * d1 + s2 * d2 + s3 * d3);
+}
+float dot16_q6k_even(int bb, int n_, int qidx,
+                     vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+                     float sx0, float sx1, float sx2, float sx3) {
+    int q = bb >> 2;
+    int ql_w = q + (n_ << 4) + qidx;
+    uint qla = qw_word(ql_w);
+    uint qlb = qw_word(ql_w + 8);
+    uint qh  = qw_word(q + 32 + (n_ << 3) + qidx);
+    int sc_w = q + 48 + (n_ << 1);
+    uint sc0 = qw_word(sc_w);
+    uint sc1 = qw_word(sc_w + 1);
+    float d  = unpackHalf2x16(qw_word(q + 52)).x;
+    return dot16_q6k_eval(d, qla, qlb, qh, sc0, sc1, qidx >> 2, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+}
+float dot16_q6k_odd(int bb, int n_, int qidx,
+                    vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+                    float sx0, float sx1, float sx2, float sx3) {
+    int q = bb >> 2;
+    int ql_w = q + (n_ << 4) + qidx;
+    uint qla = (qw_word(ql_w)     >> 16u) | (qw_word(ql_w + 1) << 16u);
+    uint qlb = (qw_word(ql_w + 8) >> 16u) | (qw_word(ql_w + 9) << 16u);
+    int qh_w = q + 32 + (n_ << 3) + qidx;
+    uint qh  = (qw_word(qh_w)     >> 16u) | (qw_word(qh_w + 1) << 16u);
+    int sc_w = q + 48 + (n_ << 1);
+    uint sw0 = qw_word(sc_w);
+    uint sw1 = qw_word(sc_w + 1);
+    uint sw2 = qw_word(sc_w + 2);
+    uint sc0 = (sw0 >> 16u) | (sw1 << 16u);
+    uint sc1 = (sw1 >> 16u) | (sw2 << 16u);
+    float d  = (n_ == 1) ? unpackHalf2x16(sw2).y : unpackHalf2x16(qw_word(q + 52)).y;
+    return dot16_q6k_eval(d, qla, qlb, qh, sc0, sc1, qidx >> 2, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+}
+float dot16_q6k(int bb, int n_, int qidx,
+                vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+                float sx0, float sx1, float sx2, float sx3) {
+    if ((bb & 2) == 0) return dot16_q6k_even(bb, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+    return dot16_q6k_odd(bb, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+}
+#endif
+
 #elif defined(QT_Q8_0)
-// 32-elem block, 4 int8 weights per lane via single u32 load
+// 32-elem block, 4 int8 weights per lane (kept for any external caller)
 float dot4_q8(int bb, int sub, float x0, float x1, float x2, float x3) {
     float d = half_w(bb);
     int q = int(get_u32_w(bb + 2 + sub * 4));
@@ -499,6 +576,35 @@ float dot4_q8(int bb, int sub, float x0, float x1, float x2, float x3) {
         float(bitfieldExtract(q, 16, 8)) * x2 +
         float(bitfieldExtract(q, 24, 8)) * x3
     );
+}
+// 4 lanes per 32-elem Q8_0 block (8 int8 weights per lane), uniform even/odd fast paths
+float dot8_q8_words(float d, uint q0, uint q1, vec4 xa, vec4 xb) {
+    int i0 = int(q0), i1 = int(q1);
+    vec4 w0 = vec4(float(bitfieldExtract(i0,  0, 8)), float(bitfieldExtract(i0,  8, 8)),
+                   float(bitfieldExtract(i0, 16, 8)), float(bitfieldExtract(i0, 24, 8)));
+    vec4 w1 = vec4(float(bitfieldExtract(i1,  0, 8)), float(bitfieldExtract(i1,  8, 8)),
+                   float(bitfieldExtract(i1, 16, 8)), float(bitfieldExtract(i1, 24, 8)));
+    return d * (dot(w0, xa) + dot(w1, xb));
+}
+float dot8_q8_even(int bb, int sub, vec4 xa, vec4 xb) {
+    int q = bb >> 2;
+    uint wd = qw_word(q);
+    float d = unpackHalf2x16(wd).x;
+    int wq = q + (sub << 1);
+    uint a = (sub == 0) ? wd : qw_word(wq);
+    uint b = qw_word(wq + 1);
+    uint c = qw_word(wq + 2);
+    return dot8_q8_words(d, (a >> 16u) | (b << 16u), (b >> 16u) | (c << 16u), xa, xb);
+}
+float dot8_q8_odd(int bb, int sub, vec4 xa, vec4 xb) {
+    int q = bb >> 2;
+    float d = unpackHalf2x16(qw_word(q)).y;
+    int wq = q + 1 + (sub << 1);
+    return dot8_q8_words(d, qw_word(wq), qw_word(wq + 1), xa, xb);
+}
+float dot8_q8(int bb, int sub, vec4 xa, vec4 xb) {
+    if ((bb & 2) == 0) return dot8_q8_even(bb, sub, xa, xb);
+    return dot8_q8_odd(bb, sub, xa, xb);
 }
 
 #else
@@ -529,7 +635,59 @@ static const char* glsl_quant_loops = R"(
 void row_dot2(int rb0, int rb1, bool has1, int cols, int x_base,
               int lane, int sz, out float a0, out float a1) {
     a0 = 0.0; a1 = 0.0;
-#if QT_BLOCK_ELEMS == 256
+#if defined(QT_Q6K)
+    int sub  = lane & 15;
+    int n_   = sub >> 3;
+    int qidx = sub & 7;
+    int npb  = sz >> 4;
+    int myp  = lane >> 4;
+    int nb   = cols >> 8;
+    int xoff = (n_ << 7) + (qidx << 2);
+    int step = npb << 1;
+    if (((nb & (step - 1)) == 0) && (((rb0 | rb1) & 3) == 0)) {
+        for (int b0 = 0; b0 < nb; b0 += step) {
+            int be = b0 + (myp << 1);
+            int bo = be * QT_BLOCK_BYTES;
+            int xe = x_base + (be << 8) + xoff;
+            vec4 x0 = vec4(x[xe+ 0], x[xe+ 1], x[xe+ 2], x[xe+ 3]);
+            vec4 x1 = vec4(x[xe+32], x[xe+33], x[xe+34], x[xe+35]);
+            vec4 x2 = vec4(x[xe+64], x[xe+65], x[xe+66], x[xe+67]);
+            vec4 x3 = vec4(x[xe+96], x[xe+97], x[xe+98], x[xe+99]);
+            float sx0 = 32.0 * ((x0.x + x0.y) + (x0.z + x0.w));
+            float sx1 = 32.0 * ((x1.x + x1.y) + (x1.z + x1.w));
+            float sx2 = 32.0 * ((x2.x + x2.y) + (x2.z + x2.w));
+            float sx3 = 32.0 * ((x3.x + x3.y) + (x3.z + x3.w));
+            a0 += dot16_q6k_even(rb0 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+            if (has1) a1 += dot16_q6k_even(rb1 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+            int xo = xe + 256;
+            vec4 y0 = vec4(x[xo+ 0], x[xo+ 1], x[xo+ 2], x[xo+ 3]);
+            vec4 y1 = vec4(x[xo+32], x[xo+33], x[xo+34], x[xo+35]);
+            vec4 y2 = vec4(x[xo+64], x[xo+65], x[xo+66], x[xo+67]);
+            vec4 y3 = vec4(x[xo+96], x[xo+97], x[xo+98], x[xo+99]);
+            float sy0 = 32.0 * ((y0.x + y0.y) + (y0.z + y0.w));
+            float sy1 = 32.0 * ((y1.x + y1.y) + (y1.z + y1.w));
+            float sy2 = 32.0 * ((y2.x + y2.y) + (y2.z + y2.w));
+            float sy3 = 32.0 * ((y3.x + y3.y) + (y3.z + y3.w));
+            a0 += dot16_q6k_odd(rb0 + bo + QT_BLOCK_BYTES, n_, qidx, y0, y1, y2, y3, sy0, sy1, sy2, sy3);
+            if (has1) a1 += dot16_q6k_odd(rb1 + bo + QT_BLOCK_BYTES, n_, qidx, y0, y1, y2, y3, sy0, sy1, sy2, sy3);
+        }
+    } else {
+        for (int b = myp; b < nb; b += npb) {
+            int bo = b * QT_BLOCK_BYTES;
+            int xi = x_base + (b << 8) + xoff;
+            vec4 x0 = vec4(x[xi+ 0], x[xi+ 1], x[xi+ 2], x[xi+ 3]);
+            vec4 x1 = vec4(x[xi+32], x[xi+33], x[xi+34], x[xi+35]);
+            vec4 x2 = vec4(x[xi+64], x[xi+65], x[xi+66], x[xi+67]);
+            vec4 x3 = vec4(x[xi+96], x[xi+97], x[xi+98], x[xi+99]);
+            float sx0 = 32.0 * ((x0.x + x0.y) + (x0.z + x0.w));
+            float sx1 = 32.0 * ((x1.x + x1.y) + (x1.z + x1.w));
+            float sx2 = 32.0 * ((x2.x + x2.y) + (x2.z + x2.w));
+            float sx3 = 32.0 * ((x3.x + x3.y) + (x3.z + x3.w));
+            a0 += dot16_q6k(rb0 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+            if (has1) a1 += dot16_q6k(rb1 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+        }
+    }
+#elif QT_BLOCK_ELEMS == 256
     int sub = lane & 31;
     int npb = sz >> 5;
     int myp = lane >> 5;
@@ -544,17 +702,36 @@ void row_dot2(int rb0, int rb1, bool has1, int cols, int x_base,
         if (has1) a1 += dot8_block(rb1 + bo, sub, x0, x1, x2, x3, x4, x5, x6, x7);
     }
 #elif defined(QT_Q8_0)
-    int sub = lane & 7;
-    int npb = sz >> 3;
-    int myp = lane >> 3;
-    int nb  = cols >> 5;
-    int c0  = sub << 2;
-    for (int b = myp; b < nb; b += npb) {
-        int xi = x_base + (b << 5) + c0;
-        float x0 = x[xi+0], x1 = x[xi+1], x2 = x[xi+2], x3 = x[xi+3];
-        int bo = b * QT_BLOCK_BYTES;
-        a0 += dot4_q8(rb0 + bo, sub, x0, x1, x2, x3);
-        if (has1) a1 += dot4_q8(rb1 + bo, sub, x0, x1, x2, x3);
+    int sub  = lane & 3;
+    int npb  = sz >> 2;
+    int myp  = lane >> 2;
+    int nb   = cols >> 5;
+    int c0   = sub << 3;
+    int step = npb << 1;
+    if (((nb & (step - 1)) == 0) && (((rb0 | rb1) & 3) == 0)) {
+        for (int b0 = 0; b0 < nb; b0 += step) {
+            int be = b0 + (myp << 1);
+            int bo = be * QT_BLOCK_BYTES;
+            int xe = x_base + (be << 5) + c0;
+            vec4 xa = vec4(x[xe+0], x[xe+1], x[xe+2], x[xe+3]);
+            vec4 xb = vec4(x[xe+4], x[xe+5], x[xe+6], x[xe+7]);
+            a0 += dot8_q8_even(rb0 + bo, sub, xa, xb);
+            if (has1) a1 += dot8_q8_even(rb1 + bo, sub, xa, xb);
+            int xo = xe + 32;
+            vec4 ya = vec4(x[xo+0], x[xo+1], x[xo+2], x[xo+3]);
+            vec4 yb = vec4(x[xo+4], x[xo+5], x[xo+6], x[xo+7]);
+            a0 += dot8_q8_odd(rb0 + bo + QT_BLOCK_BYTES, sub, ya, yb);
+            if (has1) a1 += dot8_q8_odd(rb1 + bo + QT_BLOCK_BYTES, sub, ya, yb);
+        }
+    } else {
+        for (int b = myp; b < nb; b += npb) {
+            int xi = x_base + (b << 5) + c0;
+            vec4 xa = vec4(x[xi+0], x[xi+1], x[xi+2], x[xi+3]);
+            vec4 xb = vec4(x[xi+4], x[xi+5], x[xi+6], x[xi+7]);
+            int bo = b * QT_BLOCK_BYTES;
+            a0 += dot8_q8(rb0 + bo, sub, xa, xb);
+            if (has1) a1 += dot8_q8(rb1 + bo, sub, xa, xb);
+        }
     }
 #else
     int sub = lane & 15;
@@ -575,7 +752,71 @@ void row_dot4_gu(int rg0, int rg1, int ru0, int ru1, bool has1, int cols,
                  int lane, int sz,
                  out float ag0, out float au0, out float ag1, out float au1) {
     ag0 = 0.0; au0 = 0.0; ag1 = 0.0; au1 = 0.0;
-#if QT_BLOCK_ELEMS == 256
+#if defined(QT_Q6K)
+    int sub  = lane & 15;
+    int n_   = sub >> 3;
+    int qidx = sub & 7;
+    int npb  = sz >> 4;
+    int myp  = lane >> 4;
+    int nb   = cols >> 8;
+    int xoff = (n_ << 7) + (qidx << 2);
+    int step = npb << 1;
+    if (((nb & (step - 1)) == 0) && (((rg0 | rg1 | ru0 | ru1) & 3) == 0)) {
+        for (int b0 = 0; b0 < nb; b0 += step) {
+            int be = b0 + (myp << 1);
+            int bo = be * QT_BLOCK_BYTES;
+            int xe = (be << 8) + xoff;
+            vec4 x0 = vec4(x[xe+ 0], x[xe+ 1], x[xe+ 2], x[xe+ 3]);
+            vec4 x1 = vec4(x[xe+32], x[xe+33], x[xe+34], x[xe+35]);
+            vec4 x2 = vec4(x[xe+64], x[xe+65], x[xe+66], x[xe+67]);
+            vec4 x3 = vec4(x[xe+96], x[xe+97], x[xe+98], x[xe+99]);
+            float sx0 = 32.0 * ((x0.x + x0.y) + (x0.z + x0.w));
+            float sx1 = 32.0 * ((x1.x + x1.y) + (x1.z + x1.w));
+            float sx2 = 32.0 * ((x2.x + x2.y) + (x2.z + x2.w));
+            float sx3 = 32.0 * ((x3.x + x3.y) + (x3.z + x3.w));
+            ag0 += dot16_q6k_even(rg0 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+            au0 += dot16_q6k_even(ru0 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+            if (has1) {
+                ag1 += dot16_q6k_even(rg1 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+                au1 += dot16_q6k_even(ru1 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+            }
+            int xo = xe + 256;
+            vec4 y0 = vec4(x[xo+ 0], x[xo+ 1], x[xo+ 2], x[xo+ 3]);
+            vec4 y1 = vec4(x[xo+32], x[xo+33], x[xo+34], x[xo+35]);
+            vec4 y2 = vec4(x[xo+64], x[xo+65], x[xo+66], x[xo+67]);
+            vec4 y3 = vec4(x[xo+96], x[xo+97], x[xo+98], x[xo+99]);
+            float sy0 = 32.0 * ((y0.x + y0.y) + (y0.z + y0.w));
+            float sy1 = 32.0 * ((y1.x + y1.y) + (y1.z + y1.w));
+            float sy2 = 32.0 * ((y2.x + y2.y) + (y2.z + y2.w));
+            float sy3 = 32.0 * ((y3.x + y3.y) + (y3.z + y3.w));
+            ag0 += dot16_q6k_odd(rg0 + bo + QT_BLOCK_BYTES, n_, qidx, y0, y1, y2, y3, sy0, sy1, sy2, sy3);
+            au0 += dot16_q6k_odd(ru0 + bo + QT_BLOCK_BYTES, n_, qidx, y0, y1, y2, y3, sy0, sy1, sy2, sy3);
+            if (has1) {
+                ag1 += dot16_q6k_odd(rg1 + bo + QT_BLOCK_BYTES, n_, qidx, y0, y1, y2, y3, sy0, sy1, sy2, sy3);
+                au1 += dot16_q6k_odd(ru1 + bo + QT_BLOCK_BYTES, n_, qidx, y0, y1, y2, y3, sy0, sy1, sy2, sy3);
+            }
+        }
+    } else {
+        for (int b = myp; b < nb; b += npb) {
+            int bo = b * QT_BLOCK_BYTES;
+            int xi = (b << 8) + xoff;
+            vec4 x0 = vec4(x[xi+ 0], x[xi+ 1], x[xi+ 2], x[xi+ 3]);
+            vec4 x1 = vec4(x[xi+32], x[xi+33], x[xi+34], x[xi+35]);
+            vec4 x2 = vec4(x[xi+64], x[xi+65], x[xi+66], x[xi+67]);
+            vec4 x3 = vec4(x[xi+96], x[xi+97], x[xi+98], x[xi+99]);
+            float sx0 = 32.0 * ((x0.x + x0.y) + (x0.z + x0.w));
+            float sx1 = 32.0 * ((x1.x + x1.y) + (x1.z + x1.w));
+            float sx2 = 32.0 * ((x2.x + x2.y) + (x2.z + x2.w));
+            float sx3 = 32.0 * ((x3.x + x3.y) + (x3.z + x3.w));
+            ag0 += dot16_q6k(rg0 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+            au0 += dot16_q6k(ru0 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+            if (has1) {
+                ag1 += dot16_q6k(rg1 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+                au1 += dot16_q6k(ru1 + bo, n_, qidx, x0, x1, x2, x3, sx0, sx1, sx2, sx3);
+            }
+        }
+    }
+#elif QT_BLOCK_ELEMS == 256
     int sub = lane & 31;
     int npb = sz >> 5;
     int myp = lane >> 5;
@@ -594,20 +835,47 @@ void row_dot4_gu(int rg0, int rg1, int ru0, int ru1, bool has1, int cols,
         }
     }
 #elif defined(QT_Q8_0)
-    int sub = lane & 7;
-    int npb = sz >> 3;
-    int myp = lane >> 3;
-    int nb  = cols >> 5;
-    int c0  = sub << 2;
-    for (int b = myp; b < nb; b += npb) {
-        int xi = (b << 5) + c0;
-        float x0 = x[xi+0], x1 = x[xi+1], x2 = x[xi+2], x3 = x[xi+3];
-        int bo = b * QT_BLOCK_BYTES;
-        ag0 += dot4_q8(rg0 + bo, sub, x0, x1, x2, x3);
-        au0 += dot4_q8(ru0 + bo, sub, x0, x1, x2, x3);
-        if (has1) {
-            ag1 += dot4_q8(rg1 + bo, sub, x0, x1, x2, x3);
-            au1 += dot4_q8(ru1 + bo, sub, x0, x1, x2, x3);
+    int sub  = lane & 3;
+    int npb  = sz >> 2;
+    int myp  = lane >> 2;
+    int nb   = cols >> 5;
+    int c0   = sub << 3;
+    int step = npb << 1;
+    if (((nb & (step - 1)) == 0) && (((rg0 | rg1 | ru0 | ru1) & 3) == 0)) {
+        for (int b0 = 0; b0 < nb; b0 += step) {
+            int be = b0 + (myp << 1);
+            int bo = be * QT_BLOCK_BYTES;
+            int xe = (be << 5) + c0;
+            vec4 xa = vec4(x[xe+0], x[xe+1], x[xe+2], x[xe+3]);
+            vec4 xb = vec4(x[xe+4], x[xe+5], x[xe+6], x[xe+7]);
+            ag0 += dot8_q8_even(rg0 + bo, sub, xa, xb);
+            au0 += dot8_q8_even(ru0 + bo, sub, xa, xb);
+            if (has1) {
+                ag1 += dot8_q8_even(rg1 + bo, sub, xa, xb);
+                au1 += dot8_q8_even(ru1 + bo, sub, xa, xb);
+            }
+            int xo = xe + 32;
+            vec4 ya = vec4(x[xo+0], x[xo+1], x[xo+2], x[xo+3]);
+            vec4 yb = vec4(x[xo+4], x[xo+5], x[xo+6], x[xo+7]);
+            ag0 += dot8_q8_odd(rg0 + bo + QT_BLOCK_BYTES, sub, ya, yb);
+            au0 += dot8_q8_odd(ru0 + bo + QT_BLOCK_BYTES, sub, ya, yb);
+            if (has1) {
+                ag1 += dot8_q8_odd(rg1 + bo + QT_BLOCK_BYTES, sub, ya, yb);
+                au1 += dot8_q8_odd(ru1 + bo + QT_BLOCK_BYTES, sub, ya, yb);
+            }
+        }
+    } else {
+        for (int b = myp; b < nb; b += npb) {
+            int xi = (b << 5) + c0;
+            vec4 xa = vec4(x[xi+0], x[xi+1], x[xi+2], x[xi+3]);
+            vec4 xb = vec4(x[xi+4], x[xi+5], x[xi+6], x[xi+7]);
+            int bo = b * QT_BLOCK_BYTES;
+            ag0 += dot8_q8(rg0 + bo, sub, xa, xb);
+            au0 += dot8_q8(ru0 + bo, sub, xa, xb);
+            if (has1) {
+                ag1 += dot8_q8(rg1 + bo, sub, xa, xb);
+                au1 += dot8_q8(ru1 + bo, sub, xa, xb);
+            }
         }
     }
 #else
@@ -742,14 +1010,100 @@ void main(){
         int rb0 = base_byte + (ids[slot] * rows + row0) * stride;
         float s0, s1;
         row_dot2(rb0, rb0 + stride, has1, cols, slot * cols, lane, sz, s0, s1);
-        s0 = subgroupAdd(s0);
-        if(has1) s1 = subgroupAdd(s1);
-        if(subgroupElect()){
-            float rw = route[slot];
-            tot0 += rw * s0;
-            if(has1) tot1 += rw * s1;
-        }
+        float rw = route[slot];
+        tot0 += rw * s0;
+        if(has1) tot1 += rw * s1;
     }
+    tot0 = subgroupAdd(tot0);
+    if(has1) tot1 = subgroupAdd(tot1);
+    if(subgroupElect()){
+        outv[row0] = tot0;
+        if(has1) outv[row0 + 1] = tot1;
+    }
+}
+)";
+
+// Cache-aware fused expert gate+up+SiLU (6 bindings: 0=O, 1=X, 2=W, 3=IDS, 4=WPOOL, 5=CMAP)
+static const char* glsl_quant_expert_gu_fused_c_body = R"(
+layout(local_size_x=256) in;
+layout(set=0,binding=0) writeonly buffer O { float outv[]; };
+layout(set=0,binding=1) readonly buffer X { float x[]; };
+layout(set=0,binding=3) readonly buffer IDS { int ids[]; };
+layout(push_constant) uniform PC {
+    int base_gate; int base_up; int rows; int cols; int top;
+    int cmap_base; int slot_bytes; int pool_off_gate; int pool_off_up;
+};
+%%LOOPS%%
+void main(){
+    init_iq_tables();
+    int z0 = (int(gl_WorkGroupID.x)*int(gl_NumSubgroups) + int(gl_SubgroupID)) * 2;
+    int slot = z0 / rows, row0 = z0 % rows;
+    if(slot >= top) return;
+    bool has1 = (row0 + 1) < rows;
+    int lane = int(gl_SubgroupInvocationID), sz = int(gl_SubgroupSize);
+    int stride = (cols / QT_BLOCK_ELEMS) * QT_BLOCK_BYTES;
+    int eid = ids[slot];
+    int cslot = cmap[cmap_base + eid];
+    float g0, u0, g1, u1;
+    if(cslot >= 0){
+        int pb = cslot * slot_bytes;
+        int rg0 = pb + pool_off_gate + row0 * stride;
+        int ru0 = pb + pool_off_up   + row0 * stride;
+        p_row_dot4_gu(rg0, rg0 + stride, ru0, ru0 + stride,
+                      has1, cols, lane, sz, g0, u0, g1, u1);
+    }else{
+        int off = (eid * rows + row0) * stride;
+        int rg0 = base_gate + off;
+        int ru0 = base_up   + off;
+        row_dot4_gu(rg0, rg0 + stride, ru0, ru0 + stride,
+                    has1, cols, lane, sz, g0, u0, g1, u1);
+    }
+    g0 = subgroupAdd(g0); u0 = subgroupAdd(u0);
+    if(has1){ g1 = subgroupAdd(g1); u1 = subgroupAdd(u1); }
+    if(subgroupElect()){
+        outv[slot * rows + row0] = (g0 / (1.0 + exp(-g0))) * u0;
+        if(has1) outv[slot * rows + row0 + 1] = (g1 / (1.0 + exp(-g1))) * u1;
+    }
+}
+)";
+
+// Cache-aware expert down projection (7 bindings: 0=O, 1=X, 2=W, 3=IDS, 4=RW, 5=WPOOL, 6=CMAP)
+static const char* glsl_quant_expert_down_c_body = R"(
+layout(local_size_x=256) in;
+layout(set=0,binding=0) writeonly buffer O { float outv[]; };
+layout(set=0,binding=1) readonly buffer X { float x[]; };
+layout(set=0,binding=3) readonly buffer IDS { int ids[]; };
+layout(set=0,binding=4) readonly buffer RW { float route[]; };
+layout(push_constant) uniform PC {
+    int base_byte; int rows; int cols; int top;
+    int cmap_base; int slot_bytes; int pool_off_down; int unused;
+};
+%%LOOPS%%
+void main(){
+    init_iq_tables();
+    int row0 = (int(gl_WorkGroupID.x)*int(gl_NumSubgroups) + int(gl_SubgroupID)) * 2;
+    if(row0 >= rows) return;
+    bool has1 = (row0 + 1) < rows;
+    int lane = int(gl_SubgroupInvocationID), sz = int(gl_SubgroupSize);
+    int stride = (cols / QT_BLOCK_ELEMS) * QT_BLOCK_BYTES;
+    float tot0 = 0.0, tot1 = 0.0;
+    for(int slot = 0; slot < top; ++slot){
+        int eid = ids[slot];
+        int cslot = cmap[cmap_base + eid];
+        float s0, s1;
+        if(cslot >= 0){
+            int rb0 = cslot * slot_bytes + pool_off_down + row0 * stride;
+            p_row_dot2(rb0, rb0 + stride, has1, cols, slot * cols, lane, sz, s0, s1);
+        }else{
+            int rb0 = base_byte + (eid * rows + row0) * stride;
+            row_dot2(rb0, rb0 + stride, has1, cols, slot * cols, lane, sz, s0, s1);
+        }
+        float rw = route[slot];
+        tot0 += rw * s0;
+        if(has1) tot1 += rw * s1;
+    }
+    tot0 = subgroupAdd(tot0);
+    if(has1) tot1 = subgroupAdd(tot1);
     if(subgroupElect()){
         outv[row0] = tot0;
         if(has1) outv[row0 + 1] = tot1;
@@ -955,7 +1309,9 @@ static std::string build_unified_quant_shader36(const std::string& iq_tables,
                                                 const char* body,
                                                 uint32_t ty,
                                                 bool use_subgroups,
-                                                int w_binding = 2) {
+                                                int w_binding = 2,
+                                                int pool_binding = -1,
+                                                int map_binding = -1) {
     const char* def = qt_define_for_type36(ty);
     if (!def) throw std::runtime_error("unsupported quant shader type " + std::to_string(ty));
     std::string out = "#version 450\n";
@@ -965,15 +1321,66 @@ static std::string build_unified_quant_shader36(const std::string& iq_tables,
     }
     out += std::string("#define ") + def + " 1\n";
     out += "#define QW_BINDING " + std::to_string(w_binding) + "\n";
+    if (pool_binding >= 0 && map_binding >= 0) {
+        out += "#define QW_CACHE_POOL 1\n";
+        out += "#define QW_POOL_BINDING " + std::to_string(pool_binding) + "\n";
+        out += "#define QW_MAP_BINDING "  + std::to_string(map_binding)  + "\n";
+    }
     if (qt_needs_iq_tables_file36(ty)) out += iq_tables;
     if (ty == GGML_TYPE_IQ2_XS) out += glsl_iq2xs_tables;
     if (ty == GGML_TYPE_IQ1_M)  out += build_iq1s_glsl_table36();
     out += glsl_quant_helpers_unified;
     if (use_subgroups) out += glsl_quant_dot_helpers;
+    std::string loops(glsl_quant_loops);
+    if (pool_binding >= 0 && map_binding >= 0 && use_subgroups) {
+        std::string h(glsl_quant_helpers_unified);
+        const size_t h0 = h.find("uint get_byte_w");
+        const size_t h1 = h.find("#if defined(QT_IQ2XXS)");
+        if (h0 != std::string::npos && h1 != std::string::npos && h1 > h0) {
+            std::string pcode = h.substr(h0, h1 - h0) + "\n"
+                              + std::string(glsl_quant_dot_helpers) + "\n"
+                              + std::string(glsl_quant_loops);
+            auto rename_fn = [](std::string& s, const char* from, const char* to) {
+                const size_t flen = strlen(from), tlen = strlen(to);
+                auto is_id = [](char ch) {
+                    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                           (ch >= '0' && ch <= '9') || ch == '_';
+                };
+                size_t p = 0;
+                while ((p = s.find(from, p)) != std::string::npos) {
+                    const bool ok_pre = (p == 0) || !is_id(s[p - 1]);
+                    const bool ok_post = (p + flen < s.size()) && (s[p + flen] == '(');
+                    if (ok_pre && ok_post) { s.replace(p, flen, to); p += tlen; }
+                    else { p += flen; }
+                }
+            };
+            rename_fn(pcode, "qw_word",        "qw_word_p");
+            rename_fn(pcode, "get_byte_w",     "p_get_byte_w");
+            rename_fn(pcode, "get_u16_w",      "p_get_u16_w");
+            rename_fn(pcode, "get_u32_w",      "p_get_u32_w");
+            rename_fn(pcode, "half_w",         "p_half_w");
+            rename_fn(pcode, "int8_w",         "p_int8_w");
+            rename_fn(pcode, "scale_min_k4",   "p_scale_min_k4");
+            rename_fn(pcode, "dot8_block",     "p_dot8_block");
+            rename_fn(pcode, "dot16_q6k_eval", "p_dot16_q6k_eval");
+            rename_fn(pcode, "dot16_q6k_even", "p_dot16_q6k_even");
+            rename_fn(pcode, "dot16_q6k_odd",  "p_dot16_q6k_odd");
+            rename_fn(pcode, "dot16_q6k",      "p_dot16_q6k");
+            rename_fn(pcode, "dot4_q8",        "p_dot4_q8");
+            rename_fn(pcode, "dot8_q8_words",  "p_dot8_q8_words");
+            rename_fn(pcode, "dot8_q8_even",   "p_dot8_q8_even");
+            rename_fn(pcode, "dot8_q8_odd",    "p_dot8_q8_odd");
+            rename_fn(pcode, "dot8_q8",        "p_dot8_q8");
+            rename_fn(pcode, "dot2_nib32",     "p_dot2_nib32");
+            rename_fn(pcode, "row_dot2",       "p_row_dot2");
+            rename_fn(pcode, "row_dot4_gu",    "p_row_dot4_gu");
+            loops += "\n" + pcode;
+        }
+    }
     std::string b(body);
     const std::string marker = "%%LOOPS%%";
     size_t pos = b.find(marker);
-    if (pos != std::string::npos) b.replace(pos, marker.size(), glsl_quant_loops);
+    if (pos != std::string::npos) b.replace(pos, marker.size(), loops);
     out += b;
     return out;
 }

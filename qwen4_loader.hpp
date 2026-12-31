@@ -28,6 +28,8 @@ struct PCMatQ36 { int k, n, accum, out_offset, base_byte, block_bytes, block_ele
 struct PCMat2_36 { int k, n0, n1, accum; };
 struct PCPrep36 { int pos, seq, slot, heads, kv_heads, head_dim, rot_dim; float theta; };
 struct PCGuFused36 { int base_gate, base_up, rows, cols, top; };
+struct PCGuFusedC36 { int base_gate, base_up, rows, cols, top, cmap_base, slot_bytes, pool_off_gate, pool_off_up; };
+struct PCDownC36 { int base_byte, rows, cols, top, cmap_base, slot_bytes, pool_off_down, unused; };
 struct PCRms36 { int size, ept, woff, ioff, ooff; };
 struct PC4 { int a, b, c, d; };
 struct PCQ36 { int pos, heads, hd, rd; float theta; };
@@ -417,6 +419,15 @@ static void dequant_block36(uint32_t type, const uint8_t* p, float* y) {
         }
         return;
     }
+    if (type == GGML_TYPE_F16) {
+        y[0] = f16_f32_36(rd16(p));
+        return;
+    }
+    if (type == 30) { // GGML_TYPE_BF16
+        uint32_t u = (uint32_t)rd16(p) << 16;
+        memcpy(&y[0], &u, 4);
+        return;
+    }
     throw std::runtime_error("static tensor uses unsupported CPU dequant type " + std::to_string(type));
 }
 
@@ -437,6 +448,9 @@ struct Config36 {
     int gpu_layers = -1;
     bool quant_static = false;
     std::string expert_mode;
+    int mtp_draft_k = 0;
+    int mtp_layers = 0;
+    int mtp_layer_idx = -1;
     // Qwen4 PLE / Engram n-gram hash table metadata
     int ple_ngram_size = 0;
     int ple_heads_per_ngram = 0;
@@ -536,6 +550,7 @@ struct LayerDescCache36 {
 
     // Routed experts
     int gu_fused_index = -1;
+    bool use_expert_cache = false;
     VulkanCompute::Pipeline* p_exp_gu_fused = nullptr;
     VulkanCompute::Pipeline* p_exp_gate = nullptr;
     VulkanCompute::Pipeline* p_exp_up   = nullptr;
@@ -586,6 +601,7 @@ struct Layer36 {
     int attn_slot = -1, recur_slot = -1, ple_slot = -1;
     int shard = 0;
     int expert_source = 0;  // 0=staged, 1=host-direct, 2=VRAM
+    int cache_tier = -1;
     bool expert_converted = false;
     bool convert_pending = false;
     bool hc_w16 = false;
@@ -644,16 +660,18 @@ struct State36 {
     VulkanBuffer gdn_y, z_v, alpha_v, beta_v;
     VulkanBuffer core, gdn_out;
     VulkanBuffer router_logits, route_ids, route_weights;
-    VulkanBuffer route_ids_real, route_weights_real;
+    VulkanBuffer route_ids_real, route_weights_real, route_log, prefill_route_log;
     VulkanBuffer expert_gate, expert_up, routed;
     VulkanBuffer shared_gate, shared_up, shared_out, shared_scalar;
     VulkanBuffer hc_xn, hc_lo, hc_inject;
     VulkanBuffer ple_emb, ple_key, ple_val, ple_conv_state;
     VulkanBuffer logits, out_token, key_cache, value_cache, conv_state, delta_state;
+    VulkanBuffer snap_conv_state, snap_delta_state, snap_ple_conv_state;
     VulkanBuffer head_xb_host;
     VulkanBuffer cand;
     VulkanBuffer expert_gate_stage, expert_up_stage, expert_down_stage;
     VulkanBuffer expert_gate_cache, expert_up_cache, expert_down_cache;
+    VulkanBuffer expert_vram_pool, expert_cache_map;
     VulkanBuffer defer_result;
     BatchState36 b;
 };
@@ -675,13 +693,85 @@ struct Shard36 {
     bool prefetch_active = false;
     int last_staged_layer = -1;     // tracks which layer currently owns the shared staged cache
     int ple_layers = 0;
+    size_t route_log_stride = 256;
+    size_t prefill_log_stride = 1024;
+    size_t cache_slot_bytes = 0;
+    size_t cache_slots = 0;
+    size_t cache_off[3] = {0, 0, 0};  // 0=down, 1=gate, 2=up
+    struct CacheTier36 {
+        size_t base_byte = 0;
+        size_t slot_bytes = 0;
+        size_t slots = 0;
+        size_t used = 0;
+        size_t off[3] = {0, 0, 0};
+        int layer_count = 0;
+        std::vector<int32_t> slot_key;
+        std::vector<uint64_t> slot_tick;
+    };
+    int cache_tier_count = 0;
+    size_t cache_pool_bytes = 0;
+    CacheTier36 cache_tiers[2];
+    struct CachePromote36 { int layer; int eid; int slot; int old_key; };
+    size_t cache_used = 0;
+    uint64_t cache_tick = 0;
+    uint64_t cache_live_tokens = 0;
+    uint64_t cache_live_hits = 0;
+    uint64_t cache_live_misses = 0;
+    uint64_t cache_live_last_hits = 0;
+    uint64_t cache_live_last_total = 0;
+    uint64_t cache_promotions = 0;
+    uint64_t cache_evictions = 0;
+    std::vector<int32_t> cache_map_host;
+    std::vector<int32_t> cache_slot_key;
+    std::vector<uint64_t> cache_slot_tick;
+    std::vector<uint32_t> cache_freq;
+    std::vector<CachePromote36> pending_promotes;
+    size_t sim_budget_mb = 0;
+    size_t sim_slot_bytes = 0;
+    size_t sim_slots = 0;
+    uint64_t sim_tick = 0;
+    uint64_t sim_tokens = 0;
+    uint64_t sim_hits = 0;
+    uint64_t sim_misses = 0;
+    uint64_t sim_last_tok_hits = 0;
+    uint64_t sim_last_tok_total = 0;
+    size_t sim_seen_count = 0;
+    std::vector<uint8_t> sim_seen;
+    std::vector<int> sim_slot_key;
+    std::vector<uint64_t> sim_slot_tick;
+    std::unordered_map<int, int> sim_key_to_slot;
     VulkanBuffer ple_emb_host;
     VulkanBuffer boundary_in, boundary_out;
+};
+
+struct Mtp36 {
+    bool enabled = false;
+    int layer_idx = -1;
+    int shard = 0;
+    Layer36 layer;
+    VulkanBuffer enorm, hnorm;
+    DeviceTensor36 eh_proj;
+    VulkanBuffer hc_head_norm, hc_head_down, hc_head_up;
+    bool hc_head_w16 = false;
+    VulkanBuffer key_cache, value_cache;
+    VulkanBuffer eh_cat, x_hc_save, emb_tmp;
+    VulkanCompute::Pipeline* p_eh_proj = nullptr;
+    VulkanCompute::Pipeline* p_head_lo = nullptr;
+    VulkanCompute::Pipeline* p_head_gm = nullptr;
+    int kv_len = 0;
+    VkDescriptorSet ds_embed = VK_NULL_HANDLE;
+    VkDescriptorSet ds_eh_cat = VK_NULL_HANDLE;
+    VkDescriptorSet ds_eh_proj = VK_NULL_HANDLE;
+    VkDescriptorSet ds_eh_proj_s[QWEN4_HC_STREAMS] = {};
+    VkDescriptorSet ds_head_norm = VK_NULL_HANDLE;
+    VkDescriptorSet ds_head_lo = VK_NULL_HANDLE;
+    VkDescriptorSet ds_head_gm = VK_NULL_HANDLE;
 };
 
 struct Transformer36 {
     Config36 config;
     Weights36 weights;
+    Mtp36 mtp;
     std::vector<std::unique_ptr<Shard36>> shards;
     uint8_t* mapping = nullptr;
     size_t mapping_size = 0;
@@ -690,6 +780,7 @@ struct Transformer36 {
     std::vector<size_t> mapping_sizes;
     std::vector<uint64_t> file_sizes;
     std::vector<uint64_t> shard_data_offsets;
+    std::vector<int> fds;
     std::unordered_map<std::string, TensorInfo36> tensors;
     // PLE read-only mmap view into per_layer_token_embd.weight + token history
     const uint8_t* ple_table_ptr = nullptr;
@@ -715,6 +806,19 @@ static const TensorInfo36& tensor36(const Transformer36& t, const std::string& n
 }
 static const uint8_t* tensor_ptr36(const Transformer36& t, const TensorInfo36& ti) {
     return t.mappings[ti.shard] + t.shard_data_offsets[ti.shard] + ti.offset;
+}
+static void drop_gguf_cache36(const Transformer36& t, uint32_t shard, uint64_t file_off, size_t len) {
+#if !defined(_WIN32)
+    if (shard >= t.fds.size() || t.fds[shard] < 0 || len == 0) return;
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const uint64_t aligned_off = file_off & ~((uint64_t)page - 1);
+    const size_t aligned_len = (size_t)((file_off - aligned_off) + len);
+    posix_fadvise(t.fds[shard], (off_t)aligned_off, (off_t)aligned_len, POSIX_FADV_DONTNEED);
+    if (t.mappings[shard] && aligned_off + aligned_len <= t.mapping_sizes[shard])
+        madvise(t.mappings[shard] + aligned_off, aligned_len, MADV_DONTNEED);
+#else
+    (void)t; (void)shard; (void)file_off; (void)len;
+#endif
 }
 static size_t upload_chunk_bytes36() {
     static const size_t bytes = []() {
@@ -801,7 +905,22 @@ static bool g_host_import_broken = false;
 static bool import_tensor_range36(const Transformer36& t, const TensorInfo36& ti, uint64_t bytes,
                                   const std::string& name, VulkanBuffer& out, int& base_byte,
                                   bool allow_file = true) {
-    if (!vk.externalHostSupported || g_host_import_broken || bytes == 0) return false;
+    if (bytes == 0) return false;
+    const bool force_userptr = getenv("QWEN_VK_USE_USERPTR") && atoi(getenv("QWEN_VK_USE_USERPTR")) != 0;
+    if (!force_userptr) {
+        try {
+            VulkanBuffer gtt = vk.create_gtt_buffer((VkDeviceSize)bytes);
+            memcpy(gtt.mapped, tensor_ptr36(t, ti), (size_t)bytes);
+            drop_gguf_cache36(t, ti.shard, t.shard_data_offsets[ti.shard] + ti.offset, (size_t)bytes);
+            vkUnmapMemory(vk.device, gtt.memory);
+            gtt.mapped = nullptr;
+            out = gtt;
+            base_byte = 0;
+            return true;
+        } catch (const std::exception&) {
+        }
+    }
+    if (!vk.externalHostSupported || g_host_import_broken) return false;
     uint64_t align = vk.externalHostProperties.minImportedHostPointerAlignment;
     if (align == 0) return false;
     uintptr_t map_begin = reinterpret_cast<uintptr_t>(t.mappings[ti.shard]);
@@ -833,7 +952,7 @@ static bool import_tensor_range36(const Transformer36& t, const TensorInfo36& ti
             madvise(allocation, alloc_bytes, MADV_HUGEPAGE);
             madvise(reinterpret_cast<void*>(begin), (size_t)bytes, MADV_WILLNEED);
             memcpy(allocation, reinterpret_cast<const void*>(begin), (size_t)bytes);
-            madvise(allocation, alloc_bytes, MADV_COLLAPSE);
+            drop_gguf_cache36(t, ti.shard, t.shard_data_offsets[ti.shard] + ti.offset, (size_t)bytes);
             try {
                 VulkanBuffer imported = vk.create_external_host_buffer(allocation, (VkDeviceSize)alloc_bytes, name.c_str());
                 imported.host_import_allocation = allocation;
@@ -879,6 +998,7 @@ static DeviceTensor36 upload_matrix36(const Transformer36& t, const std::string&
         if (ti.type != GGML_TYPE_F32) { out.b = upload_f32_36(t, name); return out; }
         out.b = device_or_host_buffer36((VkDeviceSize)nel * 4);
         vk.upload_buffer(out.b, tensor_ptr36(t, ti), nel * 4);
+        drop_gguf_cache36(t, ti.shard, t.shard_data_offsets[ti.shard] + ti.offset, tensor_bytes36(ti));
         return out;
     }
     if (raw && is_quant_mv_supported36(ti.type)) {
@@ -893,6 +1013,7 @@ static DeviceTensor36 upload_matrix36(const Transformer36& t, const std::string&
         }
         out.b = device_or_host_buffer36((VkDeviceSize)bytes);
         vk.upload_buffer(out.b, tensor_ptr36(t, ti), bytes);
+        drop_gguf_cache36(t, ti.shard, t.shard_data_offsets[ti.shard] + ti.offset, (size_t)bytes);
         out.base_byte = 0;
         out.type = ti.type;
         return out;
@@ -942,6 +1063,7 @@ static DeviceTensor36 upload_matrix36(const Transformer36& t, const std::string&
         }
     } catch (...) { vk.destroy_buffer(staging); vk.destroy_buffer(out.b); throw; }
     vk.destroy_buffer(staging);
+    drop_gguf_cache36(t, ti.shard, t.shard_data_offsets[ti.shard] + ti.offset, tensor_bytes36(ti));
     out.raw = false;
     out.type = ti.type;
     return out;
@@ -1044,6 +1166,7 @@ struct ExpertWindow36 {
     size_t bytes = 0; uint32_t shard = 0; uint64_t base = 0;
     uint8_t* tensor_first[3] = {nullptr, nullptr, nullptr};
     size_t tensor_bytes[3] = {0, 0, 0};
+    uint32_t tensor_shard[3] = {0, 0, 0};
     size_t slot_off[3] = {0, 0, 0};
     size_t compact_bytes = 0;
     bool sparse = false;
@@ -1074,6 +1197,7 @@ static ExpertWindow36 expert_window36(Transformer36& t, int l, uint64_t importAl
         if (!cross_shard) { first = std::min(first, begin); last = std::max(last, end); }
         w.tensor_first[i] = reinterpret_cast<uint8_t*>(begin);
         w.tensor_bytes[i] = (size_t)(end - begin);
+        w.tensor_shard[i] = tsh;
         if (!expert_kernel_type_ok36(ti->type)) w.unsupported = true;
     }
     w.slot_off[0] = 0;
@@ -1123,7 +1247,7 @@ static void place_expert_layers36(Transformer36& t) {
         if (windows[l].unsupported) windows[l].bytes = 0;
     }
 
-    int nVram = 0, nHost = 0, nStaged = 0, nConv = 0;
+    int nVram = 0, nHost = 0, nGtt = 0, nStaged = 0, nConv = 0;
     double hostCopySec = 0, hostImportSec = 0;
 
     for (size_t si = 0; si < t.shards.size(); si++) {
@@ -1138,7 +1262,13 @@ static void place_expert_layers36(Transformer36& t) {
             (VkDeviceSize)2 * attn_layers * (VkDeviceSize)c.seq * 72 * 4 +
             (VkDeviceSize)rec_layers * 3 * 8192 * 4 +
             (VkDeviceSize)rec_layers * 32 * 128 * 128 * 4 +
-            (VkDeviceSize)c.vocab * 4 + 112ull * 1024 * 1024;
+            (VkDeviceSize)c.vocab * 4 + 192ull * 1024 * 1024;
+        if (t.mtp.enabled && (int)si == t.mtp.shard) {
+            stateReserve += (VkDeviceSize)2 * (VkDeviceSize)c.seq * 72 * 4 +
+                            (VkDeviceSize)rec_layers * 3 * 8192 * 4 +
+                            (VkDeviceSize)rec_layers * 32 * 128 * 128 * 4 +
+                            16ull * 1024 * 1024;
+        }
         VkDeviceSize freeVram = vk.free_device_local_estimate();
         if (mode == "auto")
             fprintf(stderr, "[GPU %d] expert auto-placement: %.2f GiB free VRAM.\n",
@@ -1150,14 +1280,75 @@ static void place_expert_layers36(Transformer36& t) {
                 stagingMax = std::max(stagingMax, windows[l].sparse ? windows[l].compact_bytes : windows[l].bytes);
 
         bool fileImportOk = true;
+        const bool forceUserptr = getenv("QWEN_VK_USE_USERPTR") && atoi(getenv("QWEN_VK_USE_USERPTR")) != 0;
+        bool gttAllocOk = !forceUserptr;
+        uint64_t gttBudget = UINT64_MAX;
+        if (const char* env_mb = getenv("QWEN_VK_GTT_BUDGET_MB")) {
+            gttBudget = (uint64_t)std::max(0, atoi(env_mb)) * 1024ull * 1024ull;
+        } else {
+#if !defined(_WIN32)
+            uint64_t gttTotal = 0;
+            for (int cid = 0; cid < 8; ++cid) {
+                char path[96];
+                snprintf(path, sizeof(path), "/sys/class/drm/card%d/device/mem_info_gtt_total", cid);
+                if (FILE* f = fopen(path, "r")) {
+                    unsigned long long val = 0;
+                    if (fscanf(f, "%llu", &val) == 1 && val > 0)
+                        gttTotal = (gttTotal == 0) ? (uint64_t)val : std::min(gttTotal, (uint64_t)val);
+                    fclose(f);
+                }
+            }
+            if (gttTotal > 0) {
+                const uint64_t pct85 = (gttTotal * 85ull) / 100ull;
+                const uint64_t reserve = 1536ull * 1024ull * 1024ull;
+                gttBudget = (gttTotal > reserve) ? std::min(pct85, gttTotal - reserve) : pct85;
+            }
+#endif
+        }
+        VkDeviceSize cacheReserve = 0;
+        if (mode == "auto") {
+            if (const char* ce = getenv("QWEN36_EXPERT_CACHE_MB")) {
+                long mb = atol(ce);
+                if (mb > 0) {
+                    // Keep <= 2000 MiB so signed 32-bit GLSL byte offsets never overflow
+                    mb = std::min<long>(mb, 2000);
+                    cacheReserve = (VkDeviceSize)mb * 1024ull * 1024ull;
+                }
+            } else if (t.shards.size() == 1 && !vk.isPolaris &&
+                       vk.device_local_total() > 0 &&
+                       vk.device_local_total() <= (10ull * 1024 * 1024 * 1024)) {
+                uint64_t totalExpBytes = 0;
+                for (int l = shd.layer_begin; l < shd.layer_end; ++l)
+                    totalExpBytes += windows[l].sparse ? windows[l].compact_bytes : windows[l].bytes;
+                if (freeVram > stateReserve && totalExpBytes > (freeVram - stateReserve)) {
+                    const VkDeviceSize avail = freeVram - stateReserve;
+                    const VkDeviceSize targetMb = (t.mtp.enabled && (int)si == t.mtp.shard) ? 1372ull : 1500ull;
+                    const VkDeviceSize target = (avail >= 4200ull * 1024 * 1024)
+                        ? (targetMb * 1024 * 1024) : (avail / 3);
+                    cacheReserve = std::min<VkDeviceSize>(target, 2000ull * 1024 * 1024);
+                }
+            }
+        }
+        std::vector<int> layerOrder;
+        layerOrder.reserve((size_t)(shd.layer_end - shd.layer_begin));
+        for (int l = shd.layer_begin; l < shd.layer_end; ++l) layerOrder.push_back(l);
+        if (cacheReserve > 0) {
+            std::stable_sort(layerOrder.begin(), layerOrder.end(), [&](int a, int b) {
+                const size_t ba = windows[a].sparse ? windows[a].compact_bytes : windows[a].bytes;
+                const size_t bb = windows[b].sparse ? windows[b].compact_bytes : windows[b].bytes;
+                return ba > bb;
+            });
+        }
+        uint64_t hostBytesUsed = 0;
         VulkanBuffer vramStaging;
         if (mode != "staged") {
-            for (int l = shd.layer_begin; l < shd.layer_end; l++) {
+            for (int l : layerOrder) {
                 auto& w = t.weights.layer[l];
                 if (windows[l].bytes == 0) { w.expert_source = 0; continue; }
                 const bool sparse = windows[l].sparse;
                 const size_t layerBytes = sparse ? windows[l].compact_bytes : windows[l].bytes;
-                const bool vramFits = freeVram > stateReserve && layerBytes <= (freeVram - stateReserve);
+                const VkDeviceSize vramReserve = stateReserve + cacheReserve;
+                const bool vramFits = freeVram > vramReserve && layerBytes <= (freeVram - vramReserve);
 
                 if ((mode == "vram" || mode == "auto") && vramFits) {
                     if (!vramStaging.handle) vramStaging = vk.create_host_buffer((VkDeviceSize)stagingMax);
@@ -1171,9 +1362,13 @@ static void place_expert_layers36(Transformer36& t) {
                         }
                         w.expert_file = vk.create_device_buffer((VkDeviceSize)layerBytes);
                         vk.upload_staging_buffer(w.expert_file, vramStaging, (VkDeviceSize)layerBytes);
-                        for (int i = 0; i < 3; ++i)
+                        for (int i = 0; i < 3; ++i) {
                             w.expert_tensor_off[i] = sparse ? windows[l].slot_off[i]
                                                             : (uint64_t)(windows[l].tensor_first[i] - windows[l].first);
+                            const uint32_t tsh = windows[l].tensor_shard[i];
+                            const uint64_t foff = (uint64_t)(windows[l].tensor_first[i] - t.mappings[tsh]);
+                            drop_gguf_cache36(t, tsh, foff, windows[l].tensor_bytes[i]);
+                        }
                         w.expert_file_base = windows[l].base;
                         w.expert_source = 2;
                         freeVram -= layerBytes;
@@ -1187,21 +1382,53 @@ static void place_expert_layers36(Transformer36& t) {
                 }
                 if (mode == "vram") continue;
 
-                const bool hostTierAllowed = !vk.isPolaris || getenv("QWEN_VK_FORCE_HOST_EXPERTS") != nullptr;
-                if (vk.externalHostSupported && hostTierAllowed && (mode == "direct" || mode == "auto")) {
+                const bool noHostEnv = (getenv("QWEN_VK_NO_HOST_EXPERTS") && atoi(getenv("QWEN_VK_NO_HOST_EXPERTS")) != 0);
+                const bool hostTierAllowed = !noHostEnv && (!vk.isPolaris || getenv("QWEN_VK_FORCE_HOST_EXPERTS") != nullptr);
+                const bool gttFits = (mode == "direct") || (hostBytesUsed + (uint64_t)layerBytes <= gttBudget);
+                if ((gttAllocOk || vk.externalHostSupported) && hostTierAllowed && gttFits && (mode == "direct" || mode == "auto")) {
                     ExpertWindow36 aw = expert_window36(t, l, importAlign);
                     bool imported = false;
-                    if (fileImportOk && !aw.sparse) {
+                    bool usedGtt = false;
+                    if (gttAllocOk) {
+                        try {
+                            auto i0 = std::chrono::steady_clock::now();
+                            VulkanBuffer gtt = vk.create_gtt_buffer((VkDeviceSize)aw.compact_bytes);
+                            hostImportSec += std::chrono::duration<double>(std::chrono::steady_clock::now() - i0).count();
+                            uint8_t* dst = reinterpret_cast<uint8_t*>(gtt.mapped);
+                            auto c0 = std::chrono::steady_clock::now();
+                            for (int i = 0; i < 3; ++i) {
+                                madvise(aw.tensor_first[i], aw.tensor_bytes[i], MADV_WILLNEED);
+                                memcpy(dst + aw.slot_off[i], aw.tensor_first[i], aw.tensor_bytes[i]);
+                                const uint32_t tsh = aw.tensor_shard[i];
+                                const uint64_t foff = (uint64_t)(aw.tensor_first[i] - t.mappings[tsh]);
+                                drop_gguf_cache36(t, tsh, foff, aw.tensor_bytes[i]);
+                            }
+                            hostCopySec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
+                            vkUnmapMemory(vk.device, gtt.memory);
+                            gtt.mapped = nullptr;
+                            w.expert_file = gtt;
+                            for (int i = 0; i < 3; ++i) w.expert_tensor_off[i] = aw.slot_off[i];
+                            hostBytesUsed += (uint64_t)aw.compact_bytes;
+                            imported = true;
+                            usedGtt = true;
+                            ++nGtt;
+                        } catch (const std::exception& e) {
+                            fprintf(stderr, "Native GTT full at layer %d (%s); falling back to userptr.\n", l + 1, e.what());
+                            gttAllocOk = false;
+                        }
+                    }
+                    if (!imported && vk.externalHostSupported && fileImportOk && !aw.sparse) {
                         try {
                             w.expert_file = vk.create_external_host_buffer(aw.first, (VkDeviceSize)aw.bytes, "expert file", true);
                             for (int i = 0; i < 3; ++i)
                                 w.expert_tensor_off[i] = (uint64_t)(aw.tensor_first[i] - aw.first);
+                            hostBytesUsed += (uint64_t)aw.bytes;
                             imported = true;
                         } catch (const std::exception&) {
                             fileImportOk = false;
                         }
                     }
-                    if (!imported) {
+                    if (!imported && vk.externalHostSupported) {
                         void* allocation = nullptr;
                         if (posix_memalign(&allocation, (size_t)importAlign, aw.compact_bytes) == 0 && allocation) {
                             madvise(allocation, aw.compact_bytes, MADV_HUGEPAGE);
@@ -1210,9 +1437,11 @@ static void place_expert_layers36(Transformer36& t) {
                             for (int i = 0; i < 3; ++i) {
                                 madvise(aw.tensor_first[i], aw.tensor_bytes[i], MADV_WILLNEED);
                                 memcpy(dst + aw.slot_off[i], aw.tensor_first[i], aw.tensor_bytes[i]);
+                                const uint32_t tsh = aw.tensor_shard[i];
+                                const uint64_t foff = (uint64_t)(aw.tensor_first[i] - t.mappings[tsh]);
+                                drop_gguf_cache36(t, tsh, foff, aw.tensor_bytes[i]);
                             }
                             hostCopySec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
-                            madvise(allocation, aw.compact_bytes, MADV_COLLAPSE);
                             try {
                                 auto i0 = std::chrono::steady_clock::now();
                                 w.expert_file = vk.create_external_host_buffer(allocation, (VkDeviceSize)aw.compact_bytes, "expert pin");
@@ -1220,6 +1449,7 @@ static void place_expert_layers36(Transformer36& t) {
                                 w.expert_host_allocation = allocation;
                                 w.expert_host_allocation_size = aw.compact_bytes;
                                 for (int i = 0; i < 3; ++i) w.expert_tensor_off[i] = aw.slot_off[i];
+                                hostBytesUsed += (uint64_t)aw.compact_bytes;
                                 imported = true;
                             } catch (const std::exception&) {
                                 free(allocation);
@@ -1227,7 +1457,7 @@ static void place_expert_layers36(Transformer36& t) {
                         }
                     }
                     if (imported) {
-                        w.expert_file_base = aw.sparse ? 0 : aw.base;
+                        w.expert_file_base = (usedGtt || aw.sparse) ? 0 : aw.base;
                         w.expert_source = 1;
                         ++nHost;
                         continue;
@@ -1237,6 +1467,110 @@ static void place_expert_layers36(Transformer36& t) {
             }
         }
         if (vramStaging.handle) vk.destroy_buffer(vramStaging);
+        if (cacheReserve > 0) {
+            auto a256 = [](size_t x) { return (x + 255u) & ~size_t(255u); };
+            std::vector<int> hostLayers;
+            std::vector<size_t> layerExpBytes;
+            size_t minExp = SIZE_MAX, maxExp = 0;
+            for (int l = shd.layer_begin; l < shd.layer_end; ++l) {
+                const auto& w = t.weights.layer[(size_t)l];
+                if (w.expert_converted || w.expert_source != 1 || windows[l].bytes == 0) continue;
+                size_t sb = 0;
+                for (int i = 0; i < 3; ++i)
+                    sb += a256(windows[l].tensor_bytes[i] / (size_t)c.experts);
+                hostLayers.push_back(l);
+                layerExpBytes.push_back(sb);
+                minExp = std::min(minExp, sb);
+                maxExp = std::max(maxExp, sb);
+            }
+            if (!hostLayers.empty() && maxExp > 0) {
+                const bool twoTier = (maxExp > minExp + (maxExp / 16));
+                const size_t midExp = minExp + (maxExp - minExp) / 2;
+                const int nTiers = twoTier ? 2 : 1;
+                size_t tMaxSlice[2][3] = {{0, 0, 0}, {0, 0, 0}};
+                int tCount[2] = {0, 0};
+                for (size_t idx = 0; idx < hostLayers.size(); ++idx) {
+                    const int l = hostLayers[idx];
+                    const int ti = (twoTier && layerExpBytes[idx] > midExp) ? 1 : 0;
+                    t.weights.layer[(size_t)l].cache_tier = ti;
+                    ++tCount[ti];
+                    for (int i = 0; i < 3; ++i)
+                        tMaxSlice[ti][i] = std::max(tMaxSlice[ti][i], windows[l].tensor_bytes[i] / (size_t)c.experts);
+                }
+                size_t tOff[2][3] = {{0, 0, 0}, {0, 0, 0}};
+                size_t tSlotBytes[2] = {0, 0};
+                for (int ti = 0; ti < nTiers; ++ti) {
+                    tOff[ti][0] = 0;
+                    tOff[ti][1] = a256(tMaxSlice[ti][0]);
+                    tOff[ti][2] = tOff[ti][1] + a256(tMaxSlice[ti][1]);
+                    tSlotBytes[ti] = tOff[ti][2] + a256(tMaxSlice[ti][2]);
+                }
+                const VkDeviceSize curFree = vk.free_device_local_estimate();
+                long headroomMb = 192;
+                if (const char* he = getenv("QWEN36_POOL_HEADROOM_MB")) headroomMb = std::max(16l, atol(he));
+                const VkDeviceSize dropBytes = (192 > headroomMb)
+                    ? (VkDeviceSize)(192 - headroomMb) * 1024ull * 1024ull : 0;
+                const VkDeviceSize poolReserve = (stateReserve > dropBytes) ? (stateReserve - dropBytes) : stateReserve;
+                VkDeviceSize budget = (curFree > poolReserve) ? (curFree - poolReserve) : 0;
+                budget = std::min<VkDeviceSize>(budget, 2000ull * 1024ull * 1024ull);
+                size_t tSlots[2] = {0, 0};
+                if (nTiers == 1) {
+                    tSlots[0] = (size_t)(budget / (VkDeviceSize)tSlotBytes[0]);
+                } else {
+                    const uint64_t denom = (uint64_t)tCount[0] * (uint64_t)tSlotBytes[0]
+                                         + (uint64_t)tCount[1] * (uint64_t)tSlotBytes[1];
+                    const uint64_t b0 = (denom > 0)
+                        ? (uint64_t)(((__uint128_t)budget * (uint64_t)tCount[0] * (uint64_t)tSlotBytes[0]) / denom)
+                        : (uint64_t)(budget / 2);
+                    tSlots[0] = (size_t)(b0 / (uint64_t)tSlotBytes[0]);
+                    const uint64_t used0 = (uint64_t)a256(tSlots[0] * tSlotBytes[0]);
+                    tSlots[1] = (budget > used0) ? (size_t)((budget - used0) / (uint64_t)tSlotBytes[1]) : 0;
+                    const uint64_t rem = (budget > used0 + (uint64_t)tSlots[1] * (uint64_t)tSlotBytes[1])
+                        ? (budget - used0 - (uint64_t)tSlots[1] * (uint64_t)tSlotBytes[1]) : 0;
+                    tSlots[0] += (size_t)(rem / (uint64_t)tSlotBytes[0]);
+                }
+                for (int attempt = 0; attempt < 3 && (tSlots[0] + tSlots[1]) > 0; ++attempt) {
+                    const size_t base0 = 0;
+                    const size_t base1 = a256(tSlots[0] * tSlotBytes[0]);
+                    const VkDeviceSize totalBytes = (VkDeviceSize)(base1 + tSlots[1] * tSlotBytes[1]);
+                    if (totalBytes == 0) break;
+                    try {
+                        shd.s.expert_vram_pool = vk.create_device_buffer(totalBytes);
+                        shd.cache_tier_count = nTiers;
+                        shd.cache_pool_bytes = (size_t)totalBytes;
+                        for (int ti = 0; ti < nTiers; ++ti) {
+                            auto& ct = shd.cache_tiers[ti];
+                            ct.base_byte = (ti == 0) ? base0 : base1;
+                            ct.slot_bytes = tSlotBytes[ti];
+                            ct.slots = tSlots[ti];
+                            ct.used = 0;
+                            ct.layer_count = tCount[ti];
+                            for (int i = 0; i < 3; ++i) ct.off[i] = tOff[ti][i];
+                        }
+                        for (int i = 0; i < 3; ++i) shd.cache_off[i] = tOff[0][i];
+                        shd.cache_slot_bytes = tSlotBytes[0];
+                        shd.cache_slots = tSlots[0] + tSlots[1];
+                        if (nTiers == 2) {
+                            fprintf(stderr, "[GPU %d] expert VRAM pool: %.1f MiB (%zu slots: T0 %zu@%.2f MiB/%dL + T1 %zu@%.2f MiB/%dL).\n",
+                                    shd.device_index, double(totalBytes) / (1024.0 * 1024.0),
+                                    shd.cache_slots,
+                                    tSlots[0], double(tSlotBytes[0]) / (1024.0 * 1024.0), tCount[0],
+                                    tSlots[1], double(tSlotBytes[1]) / (1024.0 * 1024.0), tCount[1]);
+                        } else {
+                            fprintf(stderr, "[GPU %d] expert VRAM pool: %.1f MiB (%zu slots @ %.2f MiB/exp for %d host layers).\n",
+                                    shd.device_index, double(totalBytes) / (1024.0 * 1024.0),
+                                    tSlots[0], double(tSlotBytes[0]) / (1024.0 * 1024.0), tCount[0]);
+                        }
+                        break;
+                    } catch (const std::exception& e) {
+                        fprintf(stderr, "[GPU %d] expert VRAM pool alloc (%zu slots) failed (%s); shrinking.\n",
+                                shd.device_index, tSlots[0] + tSlots[1], e.what());
+                        tSlots[0] = (tSlots[0] * 8) / 10;
+                        tSlots[1] = (tSlots[1] * 8) / 10;
+                    }
+                }
+            }
+        }
     }
 
     for (int l = 0; l < c.layers; l++) {
@@ -1246,7 +1580,8 @@ static void place_expert_layers36(Transformer36& t) {
     }
     if (nVram) fprintf(stderr, "Experts: %d layer(s) in VRAM.\n", nVram);
     if (nConv) fprintf(stderr, "Experts: %d layer(s) FP16-converted (resident).\n", nConv);
-    if (nHost) fprintf(stderr, "Experts: %d layer(s) host-imported (copy %.1fs, import %.1fs).\n", nHost, hostCopySec, hostImportSec);
+    if (nHost) fprintf(stderr, "Experts: %d layer(s) host-resident (%d native-GTT, %d userptr; copy %.1fs, alloc/import %.1fs).\n",
+                       nHost, nGtt, nHost - nGtt, hostCopySec, hostImportSec);
     if (nStaged) {
         fprintf(stderr, "WARNING: %d layer(s) staged over PCIe per token.\n", nStaged);
         if (getenv("QWEN36_NO_STAGED"))
@@ -1263,6 +1598,89 @@ static void place_expert_layers36(Transformer36& t) {
             w.exp_up   = expert_view36(t, b + "ffn_up_exps.weight", w);
             w.exp_down = expert_view36(t, b + "ffn_down_exps.weight", w);
         }
+    }
+    if (t.mtp.enabled) {
+        switch_device36((size_t)t.mtp.shard);
+        auto& mw = t.mtp.layer;
+        const int ml = t.mtp.layer_idx;
+        const uint64_t importAlign = std::max<uint64_t>(
+            vk.externalHostProperties.minImportedHostPointerAlignment, 2ull * 1024 * 1024);
+        ExpertWindow36 aw = expert_window36(t, ml, importAlign);
+        const char* me = getenv("QWEN36_MTP_EXPERT_MODE");
+        const bool wantVram = me && strcmp(me, "vram") == 0;
+        const bool forceUserptr = getenv("QWEN_VK_USE_USERPTR") && atoi(getenv("QWEN_VK_USE_USERPTR")) != 0;
+        const char* where = "none";
+        if (wantVram) {
+            try {
+                VulkanBuffer stg = vk.create_host_buffer((VkDeviceSize)aw.compact_bytes);
+                uint8_t* dst = reinterpret_cast<uint8_t*>(stg.mapped);
+                for (int i = 0; i < 3; ++i) {
+                    memcpy(dst + aw.slot_off[i], aw.tensor_first[i], aw.tensor_bytes[i]);
+                    const uint32_t tsh = aw.tensor_shard[i];
+                    drop_gguf_cache36(t, tsh, (uint64_t)(aw.tensor_first[i] - t.mappings[tsh]), aw.tensor_bytes[i]);
+                }
+                mw.expert_file = vk.create_device_buffer((VkDeviceSize)aw.compact_bytes);
+                vk.upload_staging_buffer(mw.expert_file, stg, (VkDeviceSize)aw.compact_bytes);
+                vk.destroy_buffer(stg);
+                for (int i = 0; i < 3; ++i) mw.expert_tensor_off[i] = aw.slot_off[i];
+                mw.expert_source = 2;
+                where = "VRAM";
+            } catch (const std::exception& e) {
+                fprintf(stderr, "[MTP] VRAM expert placement failed (%s); falling back to GTT.\n", e.what());
+                vk.destroy_buffer(mw.expert_file);
+            }
+        }
+        if (!mw.expert_file.handle && !forceUserptr) {
+            try {
+                VulkanBuffer gtt = vk.create_gtt_buffer((VkDeviceSize)aw.compact_bytes);
+                uint8_t* dst = reinterpret_cast<uint8_t*>(gtt.mapped);
+                for (int i = 0; i < 3; ++i) {
+                    madvise(aw.tensor_first[i], aw.tensor_bytes[i], MADV_WILLNEED);
+                    memcpy(dst + aw.slot_off[i], aw.tensor_first[i], aw.tensor_bytes[i]);
+                    const uint32_t tsh = aw.tensor_shard[i];
+                    drop_gguf_cache36(t, tsh, (uint64_t)(aw.tensor_first[i] - t.mappings[tsh]), aw.tensor_bytes[i]);
+                }
+                vkUnmapMemory(vk.device, gtt.memory);
+                gtt.mapped = nullptr;
+                mw.expert_file = gtt;
+                for (int i = 0; i < 3; ++i) mw.expert_tensor_off[i] = aw.slot_off[i];
+                mw.expert_source = 1;
+                where = "native-GTT";
+            } catch (const std::exception& e) {
+                fprintf(stderr, "[MTP] native-GTT expert alloc failed (%s); trying userptr.\n", e.what());
+            }
+        }
+        if (!mw.expert_file.handle && vk.externalHostSupported) {
+            void* allocation = nullptr;
+            if (posix_memalign(&allocation, (size_t)importAlign, aw.compact_bytes) == 0 && allocation) {
+                madvise(allocation, aw.compact_bytes, MADV_HUGEPAGE);
+                uint8_t* dst = reinterpret_cast<uint8_t*>(allocation);
+                for (int i = 0; i < 3; ++i) {
+                    madvise(aw.tensor_first[i], aw.tensor_bytes[i], MADV_WILLNEED);
+                    memcpy(dst + aw.slot_off[i], aw.tensor_first[i], aw.tensor_bytes[i]);
+                    const uint32_t tsh = aw.tensor_shard[i];
+                    drop_gguf_cache36(t, tsh, (uint64_t)(aw.tensor_first[i] - t.mappings[tsh]), aw.tensor_bytes[i]);
+                }
+                try {
+                    mw.expert_file = vk.create_external_host_buffer(allocation, (VkDeviceSize)aw.compact_bytes, "mtp expert pin");
+                    mw.expert_host_allocation = allocation;
+                    mw.expert_host_allocation_size = aw.compact_bytes;
+                    for (int i = 0; i < 3; ++i) mw.expert_tensor_off[i] = aw.slot_off[i];
+                    mw.expert_source = 1;
+                    where = "userptr";
+                } catch (...) {
+                    free(allocation);
+                }
+            }
+        }
+        if (!mw.expert_file.handle)
+            throw std::runtime_error("[MTP] failed to place MTP expert weights in VRAM/GTT/userptr");
+        const std::string mb = "blk." + std::to_string(ml) + ".";
+        mw.exp_gate = expert_view36(t, mb + "ffn_gate_exps.weight", mw);
+        mw.exp_up   = expert_view36(t, mb + "ffn_up_exps.weight", mw);
+        mw.exp_down = expert_view36(t, mb + "ffn_down_exps.weight", mw);
+        fprintf(stderr, "[MTP] blk.%d experts: %.1f MiB (%s, %s)\n",
+                ml, double(aw.compact_bytes) / (1024.0 * 1024.0), where, ggml_type_name36(mw.exp_gate.type));
     }
 }
 
@@ -1434,6 +1852,114 @@ static std::vector<int> vram_weighted_split36(const Transformer36& t) {
 static int prefill_chunk_max36() { return 512; }
 static size_t boundary_row_bytes36(const Config36& c) { return (size_t)c.dim * (size_t)c.hc_streams * 4; }
 
+static void load_mtp_static_weights36(Transformer36& t, size_t shard_ordinal) {
+    auto& c = t.config;
+    auto& m = t.mtp;
+    const int ml = c.mtp_layer_idx;
+    if (ml < 0 || !c.is_qwen4) return;
+    switch_device36(shard_ordinal);
+    m.layer_idx = ml;
+    m.shard = (int)shard_ordinal;
+    auto& w = m.layer;
+    w.shard = (int)shard_ordinal;
+    w.recurrent = false;
+    w.attn_slot = 0;
+    w.recur_slot = -1;
+    w.has_ple = false;
+    w.ple_slot = -1;
+    const std::string b = "blk." + std::to_string(ml) + ".";
+    const bool raw_l = c.quant_static && !(getenv("QWEN36_MTP_F16_STATIC") && atoi(getenv("QWEN36_MTP_F16_STATIC")) != 0);
+    auto load_norm_or_ones = [&](const std::string& name, int width) -> VulkanBuffer {
+        if (t.tensors.count(name)) return upload_f32_36(t, name);
+        VulkanBuffer buf = vk.create_host_buffer((size_t)width * 4);
+        float* p = (float*)buf.mapped;
+        for (int i = 0; i < width; i++) p[i] = 1.0f;
+        return buf;
+    };
+    const VkDeviceSize vramBefore = vk.deviceLocalBytes;
+    w.attn_norm = load_norm_or_ones(b + "attn_norm.weight", c.dim);
+    w.post_norm = load_norm_or_ones(b + "post_attention_norm.weight", c.dim);
+    w.hc_attn_norm = upload_f32_36(t, b + "hc_attn_norm.weight");
+    w.hc_ffn_norm  = upload_f32_36(t, b + "hc_ffn_norm.weight");
+    std::vector<float> a_di = host_f32_36(t, tensor36(t, b + "hc_attn_down_inject.weight"));
+    std::vector<float> a_up = host_f32_36(t, tensor36(t, b + "hc_attn_up.weight"));
+    std::vector<float> f_di = host_f32_36(t, tensor36(t, b + "hc_ffn_down_inject.weight"));
+    std::vector<float> f_up = host_f32_36(t, tensor36(t, b + "hc_ffn_up.weight"));
+    const char* force32 = getenv("QWEN36_HC_F32");
+    const char* q8env = getenv("QWEN36_HC_Q8");
+    const bool want_q8 = !(force32 && atoi(force32) != 0) && !(q8env && atoi(q8env) == 0)
+                         && ((c.dim * c.hc_streams) % 64 == 0);
+    if (want_q8) {
+        auto upload_hc_q8 = [&](const std::vector<float>& src, int cols, VulkanBuffer& dst) {
+            const int rows = (int)(src.size() / (size_t)cols);
+            const int nblk = cols / 32, sc_words = nblk / 2, row_words = sc_words + cols / 4;
+            std::vector<uint32_t> packed((size_t)rows * (size_t)row_words, 0);
+            for (int r = 0; r < rows; ++r) {
+                const float* rp = src.data() + (size_t)r * (size_t)cols;
+                uint32_t* dp = packed.data() + (size_t)r * (size_t)row_words;
+                uint16_t sc16[256];
+                for (int bi = 0; bi < nblk; ++bi) {
+                    const float* bp = rp + bi * 32;
+                    float amax = 0.0f;
+                    for (int j = 0; j < 32; ++j) { float a = fabsf(bp[j]); if (a > amax) amax = a; }
+                    float d = amax / 127.0f;
+                    sc16[bi] = f32_f16_36(d);
+                    float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    for (int k = 0; k < 8; ++k) {
+                        auto q8 = [&](float v) -> uint32_t {
+                            int q = (int)lrintf(v * id);
+                            if (q < -127) q = -127; else if (q > 127) q = 127;
+                            return (uint32_t)(uint8_t)(int8_t)q;
+                        };
+                        dp[sc_words + bi * 8 + k] = q8(bp[k*4+0]) | (q8(bp[k*4+1]) << 8)
+                                                  | (q8(bp[k*4+2]) << 16) | (q8(bp[k*4+3]) << 24);
+                    }
+                }
+                for (int si2 = 0; si2 < sc_words; ++si2)
+                    dp[si2] = (uint32_t)sc16[2*si2] | ((uint32_t)sc16[2*si2+1] << 16);
+            }
+            dst = vk.create_device_buffer(packed.size() * 4);
+            vk.upload_buffer(dst, packed.data(), packed.size() * 4);
+        };
+        upload_hc_q8(a_di, c.dim * c.hc_streams, w.hc_attn_down_inject);
+        upload_hc_q8(a_up, 256,                  w.hc_attn_up);
+        upload_hc_q8(f_di, c.dim * c.hc_streams, w.hc_ffn_down_inject);
+        upload_hc_q8(f_up, 256,                  w.hc_ffn_up);
+        w.hc_q8 = true; w.hc_w16 = false;
+    } else {
+        bool w16_a = false, w16_b = false, w16_c = false, w16_d = false;
+        w.hc_attn_down_inject = upload_hc_weight_36(t, tensor36(t, b + "hc_attn_down_inject.weight"), w16_a);
+        w.hc_attn_up          = upload_hc_weight_36(t, tensor36(t, b + "hc_attn_up.weight"), w16_b);
+        w.hc_ffn_down_inject  = upload_hc_weight_36(t, tensor36(t, b + "hc_ffn_down_inject.weight"), w16_c);
+        w.hc_ffn_up           = upload_hc_weight_36(t, tensor36(t, b + "hc_ffn_up.weight"), w16_d);
+        w.hc_w16 = w16_a && w16_b && w16_c && w16_d; w.hc_q8 = false;
+    }
+    w.q = upload_matrix36(t, b + "attn_q.weight", false, raw_l, false);
+    w.k = upload_matrix36(t, b + "attn_k.weight", false, raw_l, false);
+    w.v = upload_matrix36(t, b + "attn_v.weight", false, raw_l, false);
+    w.o = upload_matrix36(t, b + "attn_output.weight", false, raw_l, false);
+    w.q_norm = load_norm_or_ones(b + "attn_q_norm.weight", c.head_dim);
+    w.k_norm = load_norm_or_ones(b + "attn_k_norm.weight", c.head_dim);
+    w.router    = upload_matrix36(t, b + "ffn_gate_inp.weight", true);
+    w.sh_select = upload_matrix36(t, b + "ffn_gate_inp_shexp.weight", true);
+    w.sh_gate   = upload_matrix36(t, b + "ffn_gate_shexp.weight", false, raw_l, false);
+    w.sh_up     = upload_matrix36(t, b + "ffn_up_shexp.weight", false, raw_l, false);
+    w.sh_down   = upload_matrix36(t, b + "ffn_down_shexp.weight", false, raw_l, false);
+    m.enorm   = upload_f32_36(t, b + "nextn.enorm.weight");
+    m.hnorm   = upload_f32_36(t, b + "nextn.hnorm.weight");
+    m.eh_proj = upload_matrix36(t, b + "nextn.eh_proj.weight", false, raw_l, false);
+    m.hc_head_norm = upload_f32_36(t, b + "nextn.hc_head_norm.weight");
+    bool up16 = false;
+    m.hc_head_down = upload_hc_weight_36(t, tensor36(t, b + "nextn.hc_head_down.weight"), m.hc_head_w16);
+    m.hc_head_up   = upload_hc_weight_36(t, tensor36(t, b + "nextn.hc_head_up.weight"), up16);
+    m.hc_head_w16  = m.hc_head_w16 && up16;
+    m.enabled = true;
+    fprintf(stderr, "[MTP] loaded blk.%d static+nextn weights: %.1f MiB VRAM (eh_proj=%s, hc=%s, head=%s)\n",
+            ml, double(vk.deviceLocalBytes - vramBefore) / (1024.0 * 1024.0),
+            ggml_type_name36(m.eh_proj.type), w.hc_q8 ? "Q8" : (w.hc_w16 ? "F16" : "F32"),
+            m.hc_head_w16 ? "F16" : "F32");
+}
+
 static void load_checkpoint36(Transformer36& t, const char* path, int ctx,
                               const std::vector<int>& devices, std::vector<int> split) {
     FILE* f = fopen(path, "rb");
@@ -1549,10 +2075,14 @@ static void load_checkpoint36(Transformer36& t, const char* path, int ctx,
     t.mapping_sizes.assign((size_t)split_count, 0);
     t.file_sizes.assign((size_t)split_count, 0);
     t.shard_data_offsets.assign((size_t)split_count, 0);
+    t.fds.assign((size_t)split_count, -1);
     t.file_sizes[0] = (uint64_t)file_size;
     t.shard_data_offsets[0] = ((uint64_t)ftello(f) + alignment - 1) / alignment * alignment;
     t.mapping_sizes[0] = (file_size + page - 1) / page * page;
     t.mapping = (uint8_t*)mmap(nullptr, t.mapping_sizes[0], PROT_READ, MAP_SHARED, fileno(f), 0);
+#if !defined(_WIN32)
+    t.fds[0] = dup(fileno(f));
+#endif
     fclose(f);
     if (t.mapping == MAP_FAILED) throw std::runtime_error("mmap failed");
     t.mappings[0] = t.mapping; t.data_offset = t.shard_data_offsets[0]; t.mapping_size = t.mapping_sizes[0];
@@ -1584,6 +2114,9 @@ static void load_checkpoint36(Transformer36& t, const char* path, int ctx,
         size_t sfs = (size_t)ftello(g);
         size_t sms = (sfs + page - 1) / page * page;
         uint8_t* smap = (uint8_t*)mmap(nullptr, sms, PROT_READ, MAP_SHARED, fileno(g), 0);
+#if !defined(_WIN32)
+        t.fds[(size_t)k] = dup(fileno(g));
+#endif
         fclose(g);
         if (smap == MAP_FAILED) throw std::runtime_error("mmap failed for " + sp);
         t.mappings[(size_t)k] = smap; t.mapping_sizes[(size_t)k] = sms;
@@ -1594,6 +2127,8 @@ static void load_checkpoint36(Transformer36& t, const char* path, int ctx,
         std::string prefix = "blk." + std::to_string(t.config.layers - 1) + ".";
         if (!t.tensors.count(prefix + "nextn.eh_proj.weight")) break;
         t.config.layers--;
+        t.config.mtp_layers++;
+        t.config.mtp_layer_idx = t.config.layers;
     }
 
     auto& c = t.config;
@@ -1617,7 +2152,12 @@ static void load_checkpoint36(Transformer36& t, const char* path, int ctx,
             t.ple_table_type = pti.type;
             t.ple_table_rows = pti.dims[1];
             t.ple_row_bytes  = ((size_t)c.ple_head_dim / ggml_block_elems36(pti.type)) * ggml_block_size36(pti.type);
-            madvise(t.mappings[pti.shard], t.mapping_sizes[pti.shard], MADV_RANDOM);
+#if !defined(_WIN32)
+            const uintptr_t p_off = (uintptr_t)(t.ple_table_ptr - t.mappings[pti.shard]);
+            const uintptr_t p_align = p_off & ~(uintptr_t)(page - 1);
+            const size_t p_len = (size_t)((p_off - p_align) + tensor_bytes36(pti));
+            madvise(t.mappings[pti.shard] + p_align, p_len, MADV_RANDOM);
+#endif
             c.ple_active = true;
             fprintf(stderr, "Qwen4 PLE/Engram enabled: layers=%zu, ngram=%d, heads=%d, head_dim=%d, conv_k=%d, table=%s [%d, %llu] (mmap MADV_RANDOM)\n",
                     c.ple_layers.size(), c.ple_ngram_size, c.ple_n_heads, c.ple_head_dim, c.ple_conv_kernel,
@@ -1644,9 +2184,14 @@ static void load_checkpoint36(Transformer36& t, const char* path, int ctx,
     const size_t last_ordinal = t.shards.size() - 1;
     {
         switch_device36(0);
-        const bool host0 = (c.gpu_layers == 0 && vk.externalHostSupported) ||
-                           (getenv("QWEN36_HOST_EMBD") != nullptr && vk.externalHostSupported);
-        t.shards[0]->token = upload_matrix36(t, "token_embd.weight", false, c.quant_static || host0, host0);
+        const char* he = getenv("QWEN36_HOST_EMBD");
+        const bool auto_host_embd = (t.shards.size() == 1) && !vk.isPolaris &&
+                                    vk.device_local_total() > 0 &&
+                                    vk.device_local_total() <= (10ull * 1024 * 1024 * 1024);
+        const bool want_host_embd = he ? (atoi(he) != 0) : auto_host_embd;
+        const bool host0 = (c.gpu_layers == 0 && vk.externalHostSupported) || want_host_embd;
+        t.shards[0]->token = upload_matrix36(t, "token_embd.weight", false,
+                                            (c.quant_static && !getenv("QWEN36_F16_EMBD")) || host0, host0);  // DEBUG (gemmq_debug.patch)
     }
     {
         switch_device36(last_ordinal);
@@ -1900,6 +2445,21 @@ static void load_checkpoint36(Transformer36& t, const char* path, int ctx,
         fprintf(stderr, "\n");
     }
 
+    {
+        const char* me = getenv("QWEN36_MTP");
+        if (me && atoi(me) > 0 && c.mtp_draft_k <= 0) c.mtp_draft_k = atoi(me);
+        if (c.mtp_draft_k > 0) {
+            if (!c.is_qwen4 || c.mtp_layer_idx < 0) {
+                fprintf(stderr, "[MTP] requested (--mtp %d) but no nextn MTP layer found in GGUF; disabling.\n", c.mtp_draft_k);
+                c.mtp_draft_k = 0;
+            } else if (t.shards.size() > 1) {
+                fprintf(stderr, "[MTP] multi-GPU MTP not yet supported; disabling.\n");
+                c.mtp_draft_k = 0;
+            } else {
+                load_mtp_static_weights36(t, last_ordinal);
+            }
+        }
+    }
     place_expert_layers36(t);
     bool anyStaged = false;
     for (int l = 0; l < c.layers; l++)
@@ -1975,12 +2535,12 @@ static void build_descriptor_caches36(Transformer36& t) {
             }
             sdc.p_output  = resolve_mv16_pipe36(shd.output);
             sdc.ds_output = vk.get_descriptor_set(*sdc.p_output, {&s.logits, &s.xb, &shd.output.b});
-            sdc.ds_gumbel_partial = vk.get_descriptor_set(pipe_gumbel_partial, {&s.logits, &s.cand});
+            sdc.ds_gumbel_partial = vk.get_descriptor_set(pipe_gumbel_partial, {&s.logits, &s.cand, &s.out_token});
             sdc.ds_gumbel_final   = vk.get_descriptor_set(pipe_gumbel_final, {&s.cand, &s.out_token});
         } else if (si == 0 && shd.head_split_v0 > 0) {
             sdc.p_output          = resolve_mv16_pipe36(shd.output);
             sdc.ds_output         = vk.get_descriptor_set(*sdc.p_output, {&s.logits, &s.xb, &shd.output.b});
-            sdc.ds_gumbel_partial = vk.get_descriptor_set(pipe_gumbel_partial, {&s.logits, &s.cand});
+            sdc.ds_gumbel_partial = vk.get_descriptor_set(pipe_gumbel_partial, {&s.logits, &s.cand, &s.out_token});
             sdc.ds_gumbel_final   = vk.get_descriptor_set(pipe_gumbel_final, {&s.cand, &s.out_token});
         }
 
@@ -2049,8 +2609,12 @@ static void build_descriptor_caches36(Transformer36& t) {
                 dc.ds_sh_gate = vk.get_descriptor_set(*dc.p_sh_gate, {&s.shared_gate, ffn_in, &w.sh_gate.b});
                 dc.ds_sh_up   = vk.get_descriptor_set(*dc.p_sh_up,   {&s.shared_up,   ffn_in, &w.sh_up.b});
             }
+            VulkanBuffer route_log_view = vk.descriptor_view(
+                s.route_log, (VkDeviceSize)((size_t)(l - shd.layer_begin) * shd.route_log_stride),
+                (VkDeviceSize)((size_t)c.experts_used * sizeof(int)));
             dc.ds_top8    = vk.get_descriptor_set(p36_top8,
-                {&s.router_logits, &s.route_ids, &s.route_weights, &s.route_ids_real, &s.route_weights_real});
+                {&s.router_logits, &s.route_ids, &s.route_weights,
+                 w.expert_converted ? &s.route_ids_real : &route_log_view, &s.route_weights_real});
             dc.ds_sh_silu = vk.get_descriptor_set(p36_silu, {&s.shared_gate, &s.shared_up});
             dc.p_sh_down  = resolve_mv16_pipe36(w.sh_down);
             dc.ds_sh_down = vk.get_descriptor_set(*dc.p_sh_down, {&s.shared_out, &s.shared_gate, &w.sh_down.b});
@@ -2066,20 +2630,38 @@ static void build_descriptor_caches36(Transformer36& t) {
                 VulkanBuffer* down_w = (w.expert_source == 0) ? &s.expert_down_cache : &w.exp_down.b;
                 dc.gu_fused_index = (w.expert_source != 0 && w.exp_gate.type == w.exp_up.type)
                                   ? expert_type_index36(w.exp_gate.type) : -1;
-                if (dc.gu_fused_index >= 0) {
-                    dc.p_exp_gu_fused  = &p36_exp_gu_fused[dc.gu_fused_index];
+                const int down_idx = expert_type_index36(w.exp_down.type);
+                dc.use_expert_cache = (w.expert_source == 1 && w.cache_tier >= 0 &&
+                                       w.cache_tier < shd.cache_tier_count &&
+                                       shd.cache_tiers[w.cache_tier].slots > 0 &&
+                                       s.expert_vram_pool.handle != VK_NULL_HANDLE &&
+                                       s.expert_cache_map.handle != VK_NULL_HANDLE &&
+                                       dc.gu_fused_index >= 0 && down_idx >= 0);
+                if (dc.use_expert_cache) {
+                    dc.p_exp_gu_fused  = &p36_exp_gu_fused_c[dc.gu_fused_index];
                     dc.ds_exp_gu_fused = vk.get_descriptor_set(*dc.p_exp_gu_fused,
-                        {&s.expert_gate, ffn_in, &w.expert_file, &s.route_ids});
+                        {&s.expert_gate, ffn_in, &w.expert_file, &s.route_ids,
+                         &s.expert_vram_pool, &s.expert_cache_map});
+                    dc.p_exp_down      = &p36_exp_down_c[down_idx];
+                    dc.ds_exp_down     = vk.get_descriptor_set(*dc.p_exp_down,
+                        {&s.routed, &s.expert_gate, down_w, &s.route_ids, &s.route_weights,
+                         &s.expert_vram_pool, &s.expert_cache_map});
                 } else {
-                    dc.p_exp_gate  = gu_pipe_sel36(w.exp_gate.type);
-                    dc.p_exp_up    = gu_pipe_sel36(w.exp_up.type);
-                    dc.ds_exp_gate = vk.get_descriptor_set(*dc.p_exp_gate, {&s.expert_gate, ffn_in, gate_w, &s.route_ids});
-                    dc.ds_exp_up   = vk.get_descriptor_set(*dc.p_exp_up,   {&s.expert_up,   ffn_in, up_w,   &s.route_ids});
-                    dc.ds_exp_silu = vk.get_descriptor_set(p36_silu, {&s.expert_gate, &s.expert_up});
+                    if (dc.gu_fused_index >= 0) {
+                        dc.p_exp_gu_fused  = &p36_exp_gu_fused[dc.gu_fused_index];
+                        dc.ds_exp_gu_fused = vk.get_descriptor_set(*dc.p_exp_gu_fused,
+                            {&s.expert_gate, ffn_in, &w.expert_file, &s.route_ids});
+                    } else {
+                        dc.p_exp_gate  = gu_pipe_sel36(w.exp_gate.type);
+                        dc.p_exp_up    = gu_pipe_sel36(w.exp_up.type);
+                        dc.ds_exp_gate = vk.get_descriptor_set(*dc.p_exp_gate, {&s.expert_gate, ffn_in, gate_w, &s.route_ids});
+                        dc.ds_exp_up   = vk.get_descriptor_set(*dc.p_exp_up,   {&s.expert_up,   ffn_in, up_w,   &s.route_ids});
+                        dc.ds_exp_silu = vk.get_descriptor_set(p36_silu, {&s.expert_gate, &s.expert_up});
+                    }
+                    dc.p_exp_down  = down_pipe_sel36(w.exp_down.type);
+                    dc.ds_exp_down = vk.get_descriptor_set(*dc.p_exp_down,
+                        {&s.routed, &s.expert_gate, down_w, &s.route_ids, &s.route_weights});
                 }
-                dc.p_exp_down  = down_pipe_sel36(w.exp_down.type);
-                dc.ds_exp_down = vk.get_descriptor_set(*dc.p_exp_down,
-                    {&s.routed, &s.expert_gate, down_w, &s.route_ids, &s.route_weights});
             }
 
             if (w.has_ple) {
@@ -2106,6 +2688,78 @@ static void build_descriptor_caches36(Transformer36& t) {
                         {&s.x_hc, &s.routed, &s.shared_out, &s.shared_scalar, &s.hc_inject, &wn.hc_attn_norm, &s.hc_xn});
                 }
             }
+        }
+        if (t.mtp.enabled && (int)si == t.mtp.shard) {
+            auto& m = t.mtp;
+            auto& w = m.layer;
+            auto& dc = w.dc;
+            dc.p_hc_attn_lo = w.hc_q8 ? &p36_hc_lo8 : (w.hc_w16 ? &p36_hc_lo16 : &p36_hc_lo);
+            dc.p_hc_attn_gm = w.hc_q8 ? &p36_hc_gm8 : (w.hc_w16 ? &p36_hc_gm16 : &p36_hc_gm);
+            dc.p_hc_ffn_lo  = dc.p_hc_attn_lo;
+            dc.p_hc_ffn_gm  = dc.p_hc_attn_gm;
+            dc.ds_hc_attn_norm = vk.get_descriptor_set(p36_hc_norm, {&s.x_hc, &w.hc_attn_norm, &s.hc_xn});
+            dc.ds_hc_attn_lo   = vk.get_descriptor_set(*dc.p_hc_attn_lo, {&s.hc_xn, &w.hc_attn_down_inject, &s.hc_lo});
+            dc.ds_hc_attn_gm   = vk.get_descriptor_set(*dc.p_hc_attn_gm, {&s.hc_xn, &w.hc_attn_up, &s.hc_lo, &s.xb, &s.hc_inject});
+            dc.ds_hc_ffn_cn    = vk.get_descriptor_set(p36_hc_combine_norm, {&s.x_hc, &w.hc_ffn_norm, &s.hc_xn, &s.tmp2048, &s.hc_inject});
+            dc.ds_hc_ffn_lo    = vk.get_descriptor_set(*dc.p_hc_ffn_lo, {&s.hc_xn, &w.hc_ffn_down_inject, &s.hc_lo});
+            dc.ds_hc_ffn_gm    = vk.get_descriptor_set(*dc.p_hc_ffn_gm, {&s.hc_xn, &w.hc_ffn_up, &s.hc_lo, &s.xb, &s.hc_inject});
+            dc.p_q = resolve_mv16_pipe36(w.q); dc.ds_q = vk.get_descriptor_set(*dc.p_q, {&s.qfull, &s.xb, &w.q.b});
+            dc.p_k = resolve_mv16_pipe36(w.k); dc.ds_k = vk.get_descriptor_set(*dc.p_k, {&s.k, &s.xb, &w.k.b});
+            dc.p_v = resolve_mv16_pipe36(w.v); dc.ds_v = vk.get_descriptor_set(*dc.p_v, {&s.v, &s.xb, &w.v.b});
+            dc.ds_attn_prep   = vk.get_descriptor_set(p36_attn_prep,
+                {&s.q, &s.qfull, &w.q_norm, &s.k, &w.k_norm, &m.key_cache, &s.v, &m.value_cache});
+            dc.ds_attn_split  = vk.get_descriptor_set(p36_attn_split,
+                {&s.attn, &s.attn_partial, &s.q, &s.qfull, &m.key_cache, &m.value_cache});
+            dc.ds_attn_reduce = vk.get_descriptor_set(p36_attn_reduce, {&s.attn, &s.attn_partial, &s.qfull});
+            dc.p_o = resolve_mv16_pipe36(w.o); dc.ds_o = vk.get_descriptor_set(*dc.p_o, {&s.tmp2048, &s.attn, &w.o.b});
+            dc.ds_router_sel = vk.get_descriptor_set(p36_mv2_32,
+                {&s.router_logits, &s.shared_scalar, &s.xb, &w.router.b, &w.sh_select.b});
+            if (!w.sh_gate.raw && !w.sh_up.raw) {
+                dc.ds_sh_gu2 = vk.get_descriptor_set(p36_mv2_16,
+                    {&s.shared_gate, &s.shared_up, &s.xb, &w.sh_gate.b, &w.sh_up.b});
+            } else {
+                dc.p_sh_gate  = resolve_mv16_pipe36(w.sh_gate);
+                dc.p_sh_up    = resolve_mv16_pipe36(w.sh_up);
+                dc.ds_sh_gate = vk.get_descriptor_set(*dc.p_sh_gate, {&s.shared_gate, &s.xb, &w.sh_gate.b});
+                dc.ds_sh_up   = vk.get_descriptor_set(*dc.p_sh_up,   {&s.shared_up,   &s.xb, &w.sh_up.b});
+            }
+            dc.ds_top8    = vk.get_descriptor_set(p36_top8,
+                {&s.router_logits, &s.route_ids, &s.route_weights, &s.route_ids_real, &s.route_weights_real});
+            dc.ds_sh_silu = vk.get_descriptor_set(p36_silu, {&s.shared_gate, &s.shared_up});
+            dc.p_sh_down  = resolve_mv16_pipe36(w.sh_down);
+            dc.ds_sh_down = vk.get_descriptor_set(*dc.p_sh_down, {&s.shared_out, &s.shared_gate, &w.sh_down.b});
+            dc.gu_fused_index = (w.exp_gate.type == w.exp_up.type) ? expert_type_index36(w.exp_gate.type) : -1;
+            if (dc.gu_fused_index >= 0) {
+                dc.p_exp_gu_fused  = &p36_exp_gu_fused[dc.gu_fused_index];
+                dc.ds_exp_gu_fused = vk.get_descriptor_set(*dc.p_exp_gu_fused,
+                    {&s.expert_gate, &s.xb, &w.expert_file, &s.route_ids});
+            } else {
+                dc.p_exp_gate  = gu_pipe_sel36(w.exp_gate.type);
+                dc.p_exp_up    = gu_pipe_sel36(w.exp_up.type);
+                dc.ds_exp_gate = vk.get_descriptor_set(*dc.p_exp_gate, {&s.expert_gate, &s.xb, &w.exp_gate.b, &s.route_ids});
+                dc.ds_exp_up   = vk.get_descriptor_set(*dc.p_exp_up,   {&s.expert_up,   &s.xb, &w.exp_up.b,   &s.route_ids});
+                dc.ds_exp_silu = vk.get_descriptor_set(p36_silu, {&s.expert_gate, &s.expert_up});
+            }
+            dc.p_exp_down  = down_pipe_sel36(w.exp_down.type);
+            dc.ds_exp_down = vk.get_descriptor_set(*dc.p_exp_down,
+                {&s.routed, &s.expert_gate, &w.exp_down.b, &s.route_ids, &s.route_weights});
+            dc.ds_hc_finish = vk.get_descriptor_set(p36_hc_finish,
+                {&s.x_hc, &s.routed, &s.shared_out, &s.shared_scalar, &s.hc_inject});
+            m.ds_embed     = vk.get_descriptor_set(*sdc.p_embed, {&m.emb_tmp, &shd.token.b});
+            m.ds_eh_cat    = vk.get_descriptor_set(p36_mtp_eh_cat, {&m.eh_cat, &m.emb_tmp, &m.x_hc_save, &m.enorm, &m.hnorm});
+            m.p_eh_proj    = resolve_mv16_pipe36(m.eh_proj);
+            m.ds_eh_proj   = vk.get_descriptor_set(*m.p_eh_proj, {&s.x_hc, &m.eh_cat, &m.eh_proj.b});
+            for (int st = 0; st < c.hc_streams; ++st) {
+                VulkanBuffer eh_view = vk.descriptor_view(
+                    m.eh_cat, (VkDeviceSize)((size_t)st * (size_t)(2 * c.dim) * sizeof(float)),
+                    (VkDeviceSize)((size_t)(2 * c.dim) * sizeof(float)));
+                m.ds_eh_proj_s[st] = vk.get_descriptor_set(*m.p_eh_proj, {&s.x_hc, &eh_view, &m.eh_proj.b});
+            }
+            m.p_head_lo    = m.hc_head_w16 ? &p36_hc_lo16 : &p36_hc_lo;
+            m.p_head_gm    = m.hc_head_w16 ? &p36_hc_gm16 : &p36_hc_gm;
+            m.ds_head_norm = vk.get_descriptor_set(p36_hc_norm, {&s.x_hc, &m.hc_head_norm, &s.hc_xn});
+            m.ds_head_lo   = vk.get_descriptor_set(*m.p_head_lo, {&s.hc_xn, &m.hc_head_down, &s.hc_lo});
+            m.ds_head_gm   = vk.get_descriptor_set(*m.p_head_gm, {&s.hc_xn, &m.hc_head_up, &s.hc_lo, &s.xb, &s.hc_inject});
         }
     }
 }
@@ -2137,6 +2791,31 @@ static void alloc_state36(Transformer36& t) {
         s.route_weights      = vk.create_host_buffer(8 * 4);
         s.route_ids_real     = D(8);
         s.route_weights_real = D(8);
+        shd.route_log_stride = std::max<size_t>(256, (size_t)vk.minStorageBufferOffsetAlignment);
+        const size_t n_local_layers = (size_t)std::max(1, shd.layer_end - shd.layer_begin);
+        s.route_log          = vk.create_readback_buffer((VkDeviceSize)(n_local_layers * shd.route_log_stride));
+        if (s.route_log.mapped) memset(s.route_log.mapped, 0, (size_t)s.route_log.size);
+        if (shd.cache_slots > 0) {
+            const size_t pl_raw = (size_t)PREFILL_BATCH_MAX * (size_t)c.experts_used * sizeof(int);
+            const size_t pl_al = std::max<size_t>(256, (size_t)vk.minStorageBufferOffsetAlignment);
+            shd.prefill_log_stride = (pl_raw + pl_al - 1) & ~(pl_al - 1);
+            s.prefill_route_log = vk.create_readback_buffer((VkDeviceSize)(n_local_layers * shd.prefill_log_stride));
+            const size_t map_elems = (size_t)c.layers * (size_t)c.experts;
+            s.expert_cache_map = D(map_elems);
+            shd.cache_map_host.assign(map_elems, -1);
+            shd.cache_freq.assign(map_elems, 0);
+            shd.cache_slot_key.assign(shd.cache_slots, -1);
+            shd.cache_slot_tick.assign(shd.cache_slots, 0);
+            for (int ti = 0; ti < shd.cache_tier_count; ++ti) {
+                shd.cache_tiers[ti].slot_key.assign(shd.cache_tiers[ti].slots, -1);
+                shd.cache_tiers[ti].slot_tick.assign(shd.cache_tiers[ti].slots, 0);
+                shd.cache_tiers[ti].used = 0;
+            }
+            shd.cache_used = 0;
+            shd.pending_promotes.clear();
+            vk.upload_buffer(s.expert_cache_map, shd.cache_map_host.data(),
+                             (VkDeviceSize)(map_elems * sizeof(int32_t)));
+        }
 
         s.expert_gate   = D(8 * 512); s.expert_up = D(8 * 512);
         s.routed        = D(2048);
@@ -2236,6 +2915,26 @@ static void alloc_state36(Transformer36& t) {
         fprintf(stderr, "[GPU %d] state: layers [%d,%d), %d attn / %d recurrent, KV %.1f MiB (Q4_0)\n",
                 shd.device_index, shd.layer_begin, shd.layer_end, attn_layers, rec_layers,
                 double((size_t)attn_layers * (size_t)c.seq * kv_tok_words * 2 * 4) / (1024.0 * 1024.0));
+        if (t.mtp.enabled && (int)si == t.mtp.shard) {
+            auto& m = t.mtp;
+            s.snap_conv_state  = D((size_t)std::max(1, rec_layers) * 3 * 8192);
+            s.snap_delta_state = D((size_t)std::max(1, rec_layers) * 32 * 128 * 128);
+            if (ple_layers > 0) {
+                const size_t hist_len = (size_t)std::max(1, (c.ple_conv_kernel - 1) * c.ple_ngram_size);
+                s.snap_ple_conv_state = D((size_t)ple_layers * hist_len * (size_t)c.dim * (size_t)c.hc_streams);
+            }
+            m.key_cache   = D((size_t)c.seq * kv_tok_words);
+            m.value_cache = D((size_t)c.seq * kv_tok_words);
+            m.eh_cat      = D((size_t)c.hc_streams * (size_t)(2 * c.dim));
+            m.x_hc_save   = D((size_t)c.dim * (size_t)c.hc_streams);
+            m.emb_tmp     = D((size_t)c.dim);
+            vk.clear_buffer(m.key_cache);
+            vk.clear_buffer(m.value_cache);
+            fprintf(stderr, "[MTP] state: KV %.2f MiB (Q4_0), rollback snapshots %.1f MiB VRAM (draft K=%d)\n",
+                    double((size_t)c.seq * kv_tok_words * 2 * 4) / (1024.0 * 1024.0),
+                    double(s.snap_conv_state.size + s.snap_delta_state.size + s.snap_ple_conv_state.size) / (1024.0 * 1024.0),
+                    c.mtp_draft_k);
+        }
     }
     build_descriptor_caches36(t);
 }
@@ -2276,14 +2975,16 @@ static void free_transformer(Transformer36* t) {
             db(s.qfull); db(s.q); db(s.k); db(s.v); db(s.attn); db(s.attn_partial);
             db(s.gdn_y); db(s.core); db(s.gdn_out);
             db(s.router_logits); db(s.route_ids); db(s.route_weights);
-            db(s.route_ids_real); db(s.route_weights_real);
+            db(s.route_ids_real); db(s.route_weights_real); db(s.route_log); db(s.prefill_route_log);
             db(s.expert_gate); db(s.expert_up); db(s.routed);
             db(s.shared_gate); db(s.shared_up); db(s.shared_out); db(s.shared_scalar);
             db(s.logits); db(s.out_token); db(s.head_xb_host); db(s.cand);
             db(s.key_cache); db(s.value_cache); db(s.conv_state); db(s.delta_state);
+            db(s.snap_conv_state); db(s.snap_delta_state); db(s.snap_ple_conv_state);
             db(s.expert_gate_stage); db(s.expert_up_stage); db(s.expert_down_stage);
             db(s.defer_result);
             db(s.expert_gate_cache); db(s.expert_up_cache); db(s.expert_down_cache);
+            db(s.expert_vram_pool); db(s.expert_cache_map);
             db(s.b.x_hc); db(s.b.xb); db(s.b.tmp2048);
             db(s.b.hc_xn); db(s.b.hc_lo); db(s.b.hc_inject);
             db(s.b.qfull); db(s.b.q); db(s.b.k); db(s.b.v); db(s.b.attn);
@@ -2295,6 +2996,23 @@ static void free_transformer(Transformer36* t) {
             db(s.b.ple_emb); db(s.b.ple_key); db(s.b.ple_val); db(s.b.tokens_host);
             db(shd.boundary_in); db(shd.boundary_out);
         }
+        if (t->mtp.enabled) {
+            switch_device36((size_t)t->mtp.shard);
+            auto& m = t->mtp;
+            auto& w = m.layer;
+            db(w.expert_file);
+            if (w.expert_host_allocation) { free(w.expert_host_allocation); w.expert_host_allocation = nullptr; }
+            db(w.attn_norm); db(w.post_norm); db(w.q_norm); db(w.k_norm);
+            db(w.hc_attn_norm); db(w.hc_attn_down_inject); db(w.hc_attn_up);
+            db(w.hc_ffn_norm);  db(w.hc_ffn_down_inject);  db(w.hc_ffn_up);
+            destroy_dt36(w.q); destroy_dt36(w.k); destroy_dt36(w.v); destroy_dt36(w.o);
+            destroy_dt36(w.router); destroy_dt36(w.sh_gate); destroy_dt36(w.sh_up);
+            destroy_dt36(w.sh_down); destroy_dt36(w.sh_select);
+            db(m.enorm); db(m.hnorm); destroy_dt36(m.eh_proj);
+            db(m.hc_head_norm); db(m.hc_head_down); db(m.hc_head_up);
+            db(m.key_cache); db(m.value_cache); db(m.eh_cat); db(m.x_hc_save); db(m.emb_tmp);
+            m.enabled = false;
+        }
         t->shards.clear();
     }
     for (size_t i = 0; i < g_devices36.size(); ++i)
@@ -2304,6 +3022,10 @@ static void free_transformer(Transformer36* t) {
     for (size_t i = 0; i < t->mappings.size(); ++i)
         if (t->mappings[i] && t->mappings[i] != MAP_FAILED)
             munmap(t->mappings[i], t->mapping_sizes[i]);
+#if !defined(_WIN32)
+    for (int fd : t->fds) if (fd >= 0) close(fd);
+    t->fds.clear();
+#endif
     t->mappings.clear(); t->mapping_sizes.clear(); t->file_sizes.clear(); t->shard_data_offsets.clear();
     t->mapping = nullptr; t->mapping_size = 0; t->data_offset = 0;
 }

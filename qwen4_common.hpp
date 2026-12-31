@@ -425,6 +425,8 @@ public:
     uint64_t statSubmits = 0;
     uint64_t statPreRouterSubmits = 0;
     uint64_t statRouterReadbacks = 0;
+    double lastSubmitMs = 0.0;
+    double lastWaitMs = 0.0;
     size_t deviceLayerCount = 0;
     void set_router_ring_size(size_t n) { routerRingSize = n; }
 
@@ -497,6 +499,7 @@ public:
     void init(int requestedDevice = -1) {
         options.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
         options.SetOptimizationLevel(shaderc_optimization_level_performance);
+        if (getenv("QWEN36_SHADER_O0")) options.SetOptimizationLevel(shaderc_optimization_level_zero);  // DEBUG (gemmq_debug.patch)
         const char* globalBarrierEnv = getenv("QWEN_VK_GLOBAL_BARRIERS");
         useGlobalBarriers = !(globalBarrierEnv && atoi(globalBarrierEnv) == 0);
         const char* profileEnv = getenv("QWEN36_PROFILE");
@@ -793,6 +796,61 @@ public:
     VulkanBuffer create_host_buffer(VkDeviceSize size) {
         return create_buffer(size, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     }
+    VulkanBuffer create_gtt_buffer(VkDeviceSize size) {
+        VulkanBuffer buf;
+        buf.size = (size + 3) & ~3;
+        buf.descriptorRange = buf.size;
+        buf.properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (buf.size == 0) return buf;
+        VkBufferCreateInfo bufferInfo{};
+        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufferInfo.size = buf.size;
+        bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                           VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        check(vkCreateBuffer(device, &bufferInfo, nullptr, &buf.handle), "vkCreateBuffer(gtt)");
+        VkMemoryRequirements memRequirements;
+        vkGetBufferMemoryRequirements(device, buf.handle, &memRequirements);
+        VkMemoryAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.allocationSize = memRequirements.size;
+        try {
+            // Prefer non-cached WC GTT (fast GPU PCIe reads + sequential memcpy) and strictly exclude VRAM
+            allocInfo.memoryTypeIndex = findMemoryTypeExcluding(
+                memRequirements.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        } catch (...) {
+            try {
+                allocInfo.memoryTypeIndex = findMemoryTypeExcluding(
+                    memRequirements.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            } catch (...) {
+                vkDestroyBuffer(device, buf.handle, nullptr);
+                throw;
+            }
+        }
+        VkResult r = vkAllocateMemory(device, &allocInfo, nullptr, &buf.memory);
+        if (r != VK_SUCCESS) {
+            vkDestroyBuffer(device, buf.handle, nullptr);
+            check(r, "vkAllocateMemory(gtt)");
+        }
+        r = vkBindBufferMemory(device, buf.handle, buf.memory, 0);
+        if (r != VK_SUCCESS) {
+            vkFreeMemory(device, buf.memory, nullptr);
+            vkDestroyBuffer(device, buf.handle, nullptr);
+            check(r, "vkBindBufferMemory(gtt)");
+        }
+        r = vkMapMemory(device, buf.memory, 0, buf.size, 0, &buf.mapped);
+        if (r != VK_SUCCESS) {
+            vkFreeMemory(device, buf.memory, nullptr);
+            vkDestroyBuffer(device, buf.handle, nullptr);
+            check(r, "vkMapMemory(gtt)");
+        }
+        return buf;
+    }
     VulkanBuffer create_readback_buffer(VkDeviceSize size) {
         try {
             return create_buffer(size, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -913,6 +971,14 @@ public:
                 return i;
         }
         throw std::runtime_error("Failed to find suitable memory type");
+    }
+    uint32_t findMemoryTypeExcluding(uint32_t typeFilter, VkMemoryPropertyFlags required, VkMemoryPropertyFlags forbidden) {
+        for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; i++) {
+            VkMemoryPropertyFlags f = memoryProperties.memoryTypes[i].propertyFlags;
+            if ((typeFilter & (1u << i)) && (f & required) == required && (f & forbidden) == 0)
+                return i;
+        }
+        throw std::runtime_error("Failed to find suitable non-VRAM host memory type");
     }
 
     void destroy_buffer(VulkanBuffer& buf) {
@@ -1535,7 +1601,9 @@ public:
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &cmdBuf;
+        auto ts0 = std::chrono::steady_clock::now();
         check(vkQueueSubmit(queue, 1, &submitInfo, fence), "vkQueueSubmit");
+        auto ts1 = std::chrono::steady_clock::now();
         if (progressLabel) {
             uint64_t elapsedSeconds = 0;
             for (;;) {
@@ -1553,6 +1621,9 @@ public:
         } else {
             check(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         }
+        auto ts2 = std::chrono::steady_clock::now();
+        lastSubmitMs = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+        lastWaitMs   = std::chrono::duration<double, std::milli>(ts2 - ts1).count();
         check(vkResetFences(device, 1, &fence), "vkResetFences");
         profile_read_and_reset();
     }
@@ -1761,12 +1832,15 @@ struct Pipes36 {
     VulkanCompute::Pipeline hc_norm, hc_lo, hc_lo16, hc_gm, hc_gm16;
     VulkanCompute::Pipeline hc_combine_norm, hc_finish, hc_finish_norm;
     VulkanCompute::Pipeline ple_gate_norm, ple_conv_add;
+    VulkanCompute::Pipeline mtp_eh_cat;
     VulkanCompute::Pipeline mv2_16, mv2_32, attn_prep;
     VulkanCompute::Pipeline gumbel_partial, gumbel_final;
     VulkanCompute::Pipeline exp_gu_f16, exp_down_f16;
     VulkanCompute::Pipeline mvq[14];
     VulkanCompute::Pipeline embedq[14];
     VulkanCompute::Pipeline exp_gu_fused[11];
+    VulkanCompute::Pipeline exp_gu_fused_c[11];
+    VulkanCompute::Pipeline exp_down_c[11];
     // Batched prefill (M <= 32) pipelines
     VulkanCompute::Pipeline embed_b, gemm16_b, gemm32_b, gemm2_16_b, gemm2_32_b;
     VulkanCompute::Pipeline rms_b, accum_norm_b;
@@ -1794,12 +1868,14 @@ struct Pipes36 {
         d(exp_gu_q4k); d(exp_gu_q5k); d(exp_gu_q6k); d(exp_gu_iq1m);
         d(down_q4k); d(down_q5k); d(down_q6k); d(down_iq1m);
         d(hc_norm); d(hc_lo); d(hc_lo16); d(hc_gm); d(hc_gm16); d(hc_combine_norm); d(hc_finish); d(hc_finish_norm);
-        d(ple_gate_norm); d(ple_conv_add);
+        d(ple_gate_norm); d(ple_conv_add); d(mtp_eh_cat);
         d(mv2_16); d(mv2_32); d(attn_prep); d(gumbel_partial); d(gumbel_final);
         d(exp_gu_f16); d(exp_down_f16);
         for (auto& p : mvq) d(p);
         for (auto& p : embedq) d(p);
         for (auto& p : exp_gu_fused) d(p);
+        for (auto& p : exp_gu_fused_c) d(p);
+        for (auto& p : exp_down_c) d(p);
         d(embed_b); d(gemm16_b); d(gemm32_b); d(gemm2_16_b); d(gemm2_32_b);
         d(rms_b); d(accum_norm_b);
         d(hc_lo8); d(hc_gm8);
@@ -1888,6 +1964,7 @@ static VulkanCompute& vk_ref36() {
 #define p36_hc_finish_norm    (g_pipes36[g_dev36].hc_finish_norm)
 #define p36_ple_gate_norm   (g_pipes36[g_dev36].ple_gate_norm)
 #define p36_ple_conv_add    (g_pipes36[g_dev36].ple_conv_add)
+#define p36_mtp_eh_cat      (g_pipes36[g_dev36].mtp_eh_cat)
 #define p36_mv2_16          (g_pipes36[g_dev36].mv2_16)
 #define p36_mv2_32          (g_pipes36[g_dev36].mv2_32)
 #define p36_attn_prep       (g_pipes36[g_dev36].attn_prep)
@@ -1896,6 +1973,8 @@ static VulkanCompute& vk_ref36() {
 #define p36_mvq             (g_pipes36[g_dev36].mvq)
 #define p36_embedq          (g_pipes36[g_dev36].embedq)
 #define p36_exp_gu_fused      (g_pipes36[g_dev36].exp_gu_fused)
+#define p36_exp_gu_fused_c    (g_pipes36[g_dev36].exp_gu_fused_c)
+#define p36_exp_down_c        (g_pipes36[g_dev36].exp_down_c)
 #define p36_embed_b           (g_pipes36[g_dev36].embed_b)
 #define p36_gemm16_b          (g_pipes36[g_dev36].gemm16_b)
 #define p36_gemm32_b          (g_pipes36[g_dev36].gemm32_b)
