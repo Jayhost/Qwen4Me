@@ -14,10 +14,11 @@ struct PCRmsB36 { int size, M, x_stride, o_stride; };
 struct PCHCLoB36 { int n_out, in_dim, n_lo; float inv_hc; int M; };
 struct PCHCGmB36 { int dim, n_lo, has_inject, hc, M; };
 struct PCHCFinishB36 { int dim, hc, mode, M, reduce_top; };
-struct PCGdnUpdB36 { int slot, heads, dim, q_heads, M; };
+struct PCGdnConvB36 { int slot, channels, M, stride, save_m0; };
+struct PCGdnUpdB36 { int slot, heads, dim, q_heads, M, save_m0; };
 struct PCGdnNormB36 { int heads, dim, act, y_stride, z_off; };
 struct PCAttnCausB36 { int pos0, seq, slot, kv_heads, kv_mul, head_dim; float scale; };
-struct PCPleConvB36 { int slot, channels, kern, dil, M; };
+struct PCPleConvB36 { int slot, channels, kern, dil, M, save_m0; };
 struct PCMoeGrp36 { int M, top, n_exp, unused; };
 struct PCExpGuB36 { int base_gate, base_up, rows, cols, top; };
 struct PCExpDnB36 { int base_byte, rows, cols, top; };
@@ -124,8 +125,8 @@ static const char* glsl_gemm_f32_batched = R"(
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x=256) in;
 layout(set=0,binding=0) buffer O { float o[]; };
-layout(set=0,binding=1) readonly buffer X { float x[]; };
-layout(set=0,binding=2) readonly buffer W { float w[]; };
+layout(set=0,binding=1) readonly buffer X { vec4 x4[]; };
+layout(set=0,binding=2) readonly buffer W { vec4 w4[]; };
 layout(push_constant) uniform PC { int k; int n; int M; int accum; int out_offset; int o_stride; };
 void main(){
     int row = int(gl_WorkGroupID.x) * int(gl_NumSubgroups) + int(gl_SubgroupID);
@@ -134,18 +135,18 @@ void main(){
     int m_cnt = min(8, M - m_base);
     int lane = int(gl_SubgroupInvocationID), sz = int(gl_SubgroupSize);
     float a0=0.0, a1=0.0, a2=0.0, a3=0.0, a4=0.0, a5=0.0, a6=0.0, a7=0.0;
-    int wb = row * k, xb0 = m_base * k;
-    for(int c = lane; c < k; c += sz){
-        float wv = w[wb + c];
+    int k4 = k >> 2, wb = row * k4, xb0 = m_base * k4;
+    for(int c = lane; c < k4; c += sz){
+        vec4 wv = w4[wb + c];
         int xi = xb0 + c;
-        a0 += wv * x[xi]; xi += k;
-        if(m_cnt > 1){ a1 += wv * x[xi]; xi += k; }
-        if(m_cnt > 2){ a2 += wv * x[xi]; xi += k; }
-        if(m_cnt > 3){ a3 += wv * x[xi]; xi += k; }
-        if(m_cnt > 4){ a4 += wv * x[xi]; xi += k; }
-        if(m_cnt > 5){ a5 += wv * x[xi]; xi += k; }
-        if(m_cnt > 6){ a6 += wv * x[xi]; xi += k; }
-        if(m_cnt > 7){ a7 += wv * x[xi]; }
+        a0 += dot(wv, x4[xi]); xi += k4;
+        if(m_cnt > 1){ a1 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 2){ a2 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 3){ a3 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 4){ a4 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 5){ a5 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 6){ a6 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 7){ a7 += dot(wv, x4[xi]); }
     }
     a0 = subgroupAdd(a0);
     if(m_cnt > 1) a1 = subgroupAdd(a1);
@@ -243,9 +244,9 @@ static const char* glsl_gemm2_f32_batched = R"(
 layout(local_size_x=256) in;
 layout(set=0,binding=0) buffer O0 { float o0[]; };
 layout(set=0,binding=1) buffer O1 { float o1[]; };
-layout(set=0,binding=2) readonly buffer X { float x[]; };
-layout(set=0,binding=3) readonly buffer W0 { float w0[]; };
-layout(set=0,binding=4) readonly buffer W1 { float w1[]; };
+layout(set=0,binding=2) readonly buffer X { vec4 x4[]; };
+layout(set=0,binding=3) readonly buffer W0 { vec4 w04[]; };
+layout(set=0,binding=4) readonly buffer W1 { vec4 w14[]; };
 layout(push_constant) uniform PC { int k; int n0; int n1; int M; int accum; };
 void main(){
     int row = int(gl_WorkGroupID.x) * int(gl_NumSubgroups) + int(gl_SubgroupID);
@@ -255,19 +256,19 @@ void main(){
     int lane = int(gl_SubgroupInvocationID), sz = int(gl_SubgroupSize);
     bool is0 = row < n0;
     int r = is0 ? row : (row - n0);
-    int wb = r * k, xb0 = m_base * k;
+    int k4 = k >> 2, wb = r * k4, xb0 = m_base * k4;
     float a0=0.0, a1=0.0, a2=0.0, a3=0.0, a4=0.0, a5=0.0, a6=0.0, a7=0.0;
-    for(int c = lane; c < k; c += sz){
-        float wv = is0 ? w0[wb + c] : w1[wb + c];
+    for(int c = lane; c < k4; c += sz){
+        vec4 wv = is0 ? w04[wb + c] : w14[wb + c];
         int xi = xb0 + c;
-        a0 += wv * x[xi]; xi += k;
-        if(m_cnt > 1){ a1 += wv * x[xi]; xi += k; }
-        if(m_cnt > 2){ a2 += wv * x[xi]; xi += k; }
-        if(m_cnt > 3){ a3 += wv * x[xi]; xi += k; }
-        if(m_cnt > 4){ a4 += wv * x[xi]; xi += k; }
-        if(m_cnt > 5){ a5 += wv * x[xi]; xi += k; }
-        if(m_cnt > 6){ a6 += wv * x[xi]; xi += k; }
-        if(m_cnt > 7){ a7 += wv * x[xi]; }
+        a0 += dot(wv, x4[xi]); xi += k4;
+        if(m_cnt > 1){ a1 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 2){ a2 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 3){ a3 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 4){ a4 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 5){ a5 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 6){ a6 += dot(wv, x4[xi]); xi += k4; }
+        if(m_cnt > 7){ a7 += dot(wv, x4[xi]); }
     }
     a0 = subgroupAdd(a0);
     if(m_cnt > 1) a1 = subgroupAdd(a1);
@@ -648,7 +649,8 @@ layout(local_size_x=256) in;
 layout(set=0,binding=0) buffer QKV { float qkv[]; };
 layout(set=0,binding=1) buffer H { float hist[]; };
 layout(set=0,binding=2) readonly buffer W { float cw[]; };
-layout(push_constant) uniform PC { int slot; int channels; int M; int stride; };
+layout(set=0,binding=3) writeonly buffer SH { float snap_hist[]; };
+layout(push_constant) uniform PC { int slot; int channels; int M; int stride; int save_m0; };
 void main(){
     int c = int(gl_GlobalInvocationID.x);
     if(c >= channels) return;
@@ -661,6 +663,11 @@ void main(){
         float z = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
         h0 = h1; h1 = h2; h2 = x;
         qkv[idx] = z / (1.0 + exp(-z));
+        if(save_m0 != 0 && m == 0){
+            snap_hist[hb] = h0;
+            snap_hist[hb + channels] = h1;
+            snap_hist[hb + 2 * channels] = h2;
+        }
     }
     hist[hb] = h0;
     hist[hb + channels] = h1;
@@ -725,7 +732,8 @@ layout(local_size_x=256) in;
 layout(set=0,binding=0) writeonly buffer O { float core[]; };
 layout(set=0,binding=1) readonly buffer QKV { vec4 qkv4[]; };
 layout(set=0,binding=2) buffer ST { vec4 state4[]; };
-layout(push_constant) uniform PC { int slot; int heads; int dim; int q_heads; int M; };
+layout(set=0,binding=3) writeonly buffer SST { vec4 snap_state4[]; };
+layout(push_constant) uniform PC { int slot; int heads; int dim; int q_heads; int M; int save_m0; };
 
 shared float sh_kv[256];
 shared float sh_za[256];
@@ -786,6 +794,12 @@ void main(){
         s1 = vd * s1 + qb1 * vdl;
         s2 = vd * s2 + qb2 * vdl;
         s3 = vd * s3 + qb3 * vdl;
+        if(save_m0 != 0 && m == 0){
+            snap_state4[sb4 + 0] = s0;
+            snap_state4[sb4 + 1] = s1;
+            snap_state4[sb4 + 2] = s2;
+            snap_state4[sb4 + 3] = s3;
+        }
     }
 
     state4[sb4 + 0] = s0;
@@ -1177,7 +1191,8 @@ layout(set=0,binding=0) buffer R { float x_hc[]; };
 layout(set=0,binding=1) readonly buffer X { float normed[]; };
 layout(set=0,binding=2) buffer H { float hist[]; };
 layout(set=0,binding=3) readonly buffer W { float cw[]; };
-layout(push_constant) uniform PC { int slot; int channels; int kern; int dil; int M; };
+layout(set=0,binding=4) writeonly buffer SH { float snap_hist[]; };
+layout(push_constant) uniform PC { int slot; int channels; int kern; int dil; int M; int save_m0; };
 void main(){
     int c = int(gl_GlobalInvocationID.x);
     if(c >= channels) return;
@@ -1195,6 +1210,10 @@ void main(){
         for(int p = 0; p < hist_len - 1; ++p)
             hist[base + p * channels] = hist[base + (p + 1) * channels];
         if(hist_len > 0) hist[base + (hist_len - 1) * channels] = cur;
+        if(save_m0 != 0 && m == 0){
+            for(int p = 0; p < hist_len; ++p)
+                snap_hist[base + p * channels] = hist[base + p * channels];
+        }
         x_hc[idx] += z / (1.0 + exp(-z));
     }
 }
@@ -1222,7 +1241,7 @@ static const char* glsl_hc_lo8_batched = R"(
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x=256) in;
-layout(set=0,binding=0) readonly buffer X { float xn[]; };
+layout(set=0,binding=0) readonly buffer X { vec4 xn4[]; };
 layout(set=0,binding=1) readonly buffer DI { uint di[]; };
 layout(set=0,binding=2) writeonly buffer O { float lo[]; };
 layout(push_constant) uniform PC { int n_out; int in_dim; int n_lo; float inv_hc; int M; };
@@ -1232,27 +1251,33 @@ void main(){
     if(row >= n_out || m_base >= M) return;
     int m_cnt = min(8, M - m_base);
     int lane = int(gl_SubgroupInvocationID), sz = int(gl_SubgroupSize);
+    int nblk = in_dim >> 5;
     int sc_words = in_dim >> 6;
     int q_words  = in_dim >> 2;
     int rb = row * (sc_words + q_words);
-    int xb0 = m_base * in_dim;
+    int qb = rb + sc_words;
+    int xb0 = m_base * q_words;
+    int sub = lane & 1, myp = lane >> 1, npb = sz >> 1;
     float a0=0.0, a1=0.0, a2=0.0, a3=0.0, a4=0.0, a5=0.0, a6=0.0, a7=0.0;
-    for(int j = lane; j < q_words; j += sz){
-        int b = j >> 3;
+    for(int b = myp; b < nblk; b += npb){
         vec2 sc2 = unpackHalf2x16(di[rb + (b >> 1)]);
         float d = ((b & 1) != 0) ? sc2.y : sc2.x;
-        int pk = int(di[rb + sc_words + j]);
-        vec4 wv = d * vec4(bitfieldExtract(pk, 0, 8), bitfieldExtract(pk, 8, 8),
-                           bitfieldExtract(pk, 16, 8), bitfieldExtract(pk, 24, 8));
-        int xi = xb0 + (j << 2);
-        a0 += dot(wv, vec4(xn[xi], xn[xi+1], xn[xi+2], xn[xi+3])); xi += in_dim;
-        if(m_cnt > 1){ a1 += dot(wv, vec4(xn[xi], xn[xi+1], xn[xi+2], xn[xi+3])); xi += in_dim; }
-        if(m_cnt > 2){ a2 += dot(wv, vec4(xn[xi], xn[xi+1], xn[xi+2], xn[xi+3])); xi += in_dim; }
-        if(m_cnt > 3){ a3 += dot(wv, vec4(xn[xi], xn[xi+1], xn[xi+2], xn[xi+3])); xi += in_dim; }
-        if(m_cnt > 4){ a4 += dot(wv, vec4(xn[xi], xn[xi+1], xn[xi+2], xn[xi+3])); xi += in_dim; }
-        if(m_cnt > 5){ a5 += dot(wv, vec4(xn[xi], xn[xi+1], xn[xi+2], xn[xi+3])); xi += in_dim; }
-        if(m_cnt > 6){ a6 += dot(wv, vec4(xn[xi], xn[xi+1], xn[xi+2], xn[xi+3])); xi += in_dim; }
-        if(m_cnt > 7){ a7 += dot(wv, vec4(xn[xi], xn[xi+1], xn[xi+2], xn[xi+3])); }
+        int j = (b << 3) + (sub << 2);
+        int q = qb + j;
+        int p0 = int(di[q+0]), p1 = int(di[q+1]), p2 = int(di[q+2]), p3 = int(di[q+3]);
+        vec4 w0 = d * vec4(bitfieldExtract(p0,0,8), bitfieldExtract(p0,8,8), bitfieldExtract(p0,16,8), bitfieldExtract(p0,24,8));
+        vec4 w1 = d * vec4(bitfieldExtract(p1,0,8), bitfieldExtract(p1,8,8), bitfieldExtract(p1,16,8), bitfieldExtract(p1,24,8));
+        vec4 w2 = d * vec4(bitfieldExtract(p2,0,8), bitfieldExtract(p2,8,8), bitfieldExtract(p2,16,8), bitfieldExtract(p2,24,8));
+        vec4 w3 = d * vec4(bitfieldExtract(p3,0,8), bitfieldExtract(p3,8,8), bitfieldExtract(p3,16,8), bitfieldExtract(p3,24,8));
+        int xi = xb0 + j;
+        a0 += dot(w0,xn4[xi])+dot(w1,xn4[xi+1])+dot(w2,xn4[xi+2])+dot(w3,xn4[xi+3]); xi += q_words;
+        if(m_cnt > 1){ a1 += dot(w0,xn4[xi])+dot(w1,xn4[xi+1])+dot(w2,xn4[xi+2])+dot(w3,xn4[xi+3]); xi += q_words; }
+        if(m_cnt > 2){ a2 += dot(w0,xn4[xi])+dot(w1,xn4[xi+1])+dot(w2,xn4[xi+2])+dot(w3,xn4[xi+3]); xi += q_words; }
+        if(m_cnt > 3){ a3 += dot(w0,xn4[xi])+dot(w1,xn4[xi+1])+dot(w2,xn4[xi+2])+dot(w3,xn4[xi+3]); xi += q_words; }
+        if(m_cnt > 4){ a4 += dot(w0,xn4[xi])+dot(w1,xn4[xi+1])+dot(w2,xn4[xi+2])+dot(w3,xn4[xi+3]); xi += q_words; }
+        if(m_cnt > 5){ a5 += dot(w0,xn4[xi])+dot(w1,xn4[xi+1])+dot(w2,xn4[xi+2])+dot(w3,xn4[xi+3]); xi += q_words; }
+        if(m_cnt > 6){ a6 += dot(w0,xn4[xi])+dot(w1,xn4[xi+1])+dot(w2,xn4[xi+2])+dot(w3,xn4[xi+3]); xi += q_words; }
+        if(m_cnt > 7){ a7 += dot(w0,xn4[xi])+dot(w1,xn4[xi+1])+dot(w2,xn4[xi+2])+dot(w3,xn4[xi+3]); }
     }
     a0 = subgroupAdd(a0);
     if(m_cnt > 1) a1 = subgroupAdd(a1);
@@ -1284,7 +1309,7 @@ static const char* glsl_hc_gm8_batched = R"(
 layout(local_size_x=128) in;
 layout(set=0,binding=0) readonly buffer X { float xn[]; };
 layout(set=0,binding=1) readonly buffer U { uint up[]; };
-layout(set=0,binding=2) readonly buffer L { float lo[]; };
+layout(set=0,binding=2) readonly buffer L { vec4 lo4[]; };
 layout(set=0,binding=3) writeonly buffer O { float mixed[]; };
 layout(set=0,binding=4) writeonly buffer W { float wbuf[]; };
 layout(push_constant) uniform PC { int dim; int n_lo; int has_inject; int hc; int M; };
@@ -1297,31 +1322,33 @@ void main(){
     int t = int(gl_LocalInvocationID.x);
     int sg = int(gl_SubgroupID), ns = int(gl_NumSubgroups);
     int lane = int(gl_SubgroupInvocationID), sz = int(gl_SubgroupSize);
+    int nblk = n_lo >> 5;
     int sc_words = n_lo >> 6;
-    int q_words  = n_lo >> 2;
-    int row_words = sc_words + q_words;
+    int row_words = sc_words + (n_lo >> 2);
     int hc_dim = hc * dim;
-    int lb0 = m_base * 260;
+    int lb0 = m_base * 65;
+    int sub = lane & 3, myp = lane >> 2, npb = sz >> 2;
 
     for(int r = sg; r < hc; r += ns){
         int rb = (r * dim + ii) * row_words;
+        int qb = rb + sc_words;
         float a0=0.0, a1=0.0, a2=0.0, a3=0.0, a4=0.0, a5=0.0, a6=0.0, a7=0.0;
-        for(int j = lane; j < q_words; j += sz){
-            int b = j >> 3;
+        for(int b = myp; b < nblk; b += npb){
             vec2 sc2 = unpackHalf2x16(up[rb + (b >> 1)]);
             float d = ((b & 1) != 0) ? sc2.y : sc2.x;
-            int pk = int(up[rb + sc_words + j]);
-            vec4 wv = d * vec4(bitfieldExtract(pk, 0, 8), bitfieldExtract(pk, 8, 8),
-                               bitfieldExtract(pk, 16, 8), bitfieldExtract(pk, 24, 8));
-            int li = lb0 + (j << 2);
-            a0 += dot(wv, vec4(lo[li], lo[li+1], lo[li+2], lo[li+3])); li += 260;
-            if(m_cnt > 1){ a1 += dot(wv, vec4(lo[li], lo[li+1], lo[li+2], lo[li+3])); li += 260; }
-            if(m_cnt > 2){ a2 += dot(wv, vec4(lo[li], lo[li+1], lo[li+2], lo[li+3])); li += 260; }
-            if(m_cnt > 3){ a3 += dot(wv, vec4(lo[li], lo[li+1], lo[li+2], lo[li+3])); li += 260; }
-            if(m_cnt > 4){ a4 += dot(wv, vec4(lo[li], lo[li+1], lo[li+2], lo[li+3])); li += 260; }
-            if(m_cnt > 5){ a5 += dot(wv, vec4(lo[li], lo[li+1], lo[li+2], lo[li+3])); li += 260; }
-            if(m_cnt > 6){ a6 += dot(wv, vec4(lo[li], lo[li+1], lo[li+2], lo[li+3])); li += 260; }
-            if(m_cnt > 7){ a7 += dot(wv, vec4(lo[li], lo[li+1], lo[li+2], lo[li+3])); }
+            int j = (b << 3) + (sub << 1);
+            int p0 = int(up[qb + j + 0]), p1 = int(up[qb + j + 1]);
+            vec4 w0 = d * vec4(bitfieldExtract(p0,0,8), bitfieldExtract(p0,8,8), bitfieldExtract(p0,16,8), bitfieldExtract(p0,24,8));
+            vec4 w1 = d * vec4(bitfieldExtract(p1,0,8), bitfieldExtract(p1,8,8), bitfieldExtract(p1,16,8), bitfieldExtract(p1,24,8));
+            int li = lb0 + j;
+            a0 += dot(w0, lo4[li]) + dot(w1, lo4[li+1]); li += 65;
+            if(m_cnt > 1){ a1 += dot(w0, lo4[li]) + dot(w1, lo4[li+1]); li += 65; }
+            if(m_cnt > 2){ a2 += dot(w0, lo4[li]) + dot(w1, lo4[li+1]); li += 65; }
+            if(m_cnt > 3){ a3 += dot(w0, lo4[li]) + dot(w1, lo4[li+1]); li += 65; }
+            if(m_cnt > 4){ a4 += dot(w0, lo4[li]) + dot(w1, lo4[li+1]); li += 65; }
+            if(m_cnt > 5){ a5 += dot(w0, lo4[li]) + dot(w1, lo4[li+1]); li += 65; }
+            if(m_cnt > 6){ a6 += dot(w0, lo4[li]) + dot(w1, lo4[li+1]); li += 65; }
+            if(m_cnt > 7){ a7 += dot(w0, lo4[li]) + dot(w1, lo4[li+1]); }
         }
         a0 = subgroupAdd(a0);
         if(m_cnt > 1) a1 = subgroupAdd(a1);
@@ -1351,7 +1378,8 @@ void main(){
     }
     if(has_inject != 0 && ii == 0 && t < m_cnt * hc){
         int dm = t / hc, s = t % hc;
-        float v = lo[(m_base + dm) * 260 + n_lo + s];
+        int idx = (m_base + dm) * 260 + n_lo + s;
+        float v = lo4[idx >> 2][idx & 3];
         wbuf[(m_base + dm) * hc + s] = 2.0 / (1.0 + exp(-v));
     }
 })";

@@ -1043,10 +1043,13 @@ void main(){
     int lane = int(gl_SubgroupInvocationID), sz = int(gl_SubgroupSize);
     int stride = (cols / QT_BLOCK_ELEMS) * QT_BLOCK_BYTES;
     int eid = ids[slot];
+    if(eid < 0) return;
     int cslot = cmap[cmap_base + eid];
+    if(slot_bytes < 0 && cslot < 0) return;
+    int sbytes = abs(slot_bytes);
     float g0, u0, g1, u1;
     if(cslot >= 0){
-        int pb = cslot * slot_bytes;
+        int pb = cslot * sbytes;
         int rg0 = pb + pool_off_gate + row0 * stride;
         int ru0 = pb + pool_off_up   + row0 * stride;
         p_row_dot4_gu(rg0, rg0 + stride, ru0, ru0 + stride,
@@ -1089,10 +1092,13 @@ void main(){
     float tot0 = 0.0, tot1 = 0.0;
     for(int slot = 0; slot < top; ++slot){
         int eid = ids[slot];
+        if(eid < 0) continue;
         int cslot = cmap[cmap_base + eid];
+        if(slot_bytes < 0 && cslot < 0) continue;
+        int sbytes = abs(slot_bytes);
         float s0, s1;
         if(cslot >= 0){
-            int rb0 = cslot * slot_bytes + pool_off_down + row0 * stride;
+            int rb0 = cslot * sbytes + pool_off_down + row0 * stride;
             p_row_dot2(rb0, rb0 + stride, has1, cols, slot * cols, lane, sz, s0, s1);
         }else{
             int rb0 = base_byte + (eid * rows + row0) * stride;

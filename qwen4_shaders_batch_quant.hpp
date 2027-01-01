@@ -303,7 +303,56 @@ void row_dot_m8(int rb, int cols, int cnt, int lane, int sz,
                 out float a0, out float a1, out float a2, out float a3,
                 out float a4, out float a5, out float a6, out float a7) {
     a0=0.0; a1=0.0; a2=0.0; a3=0.0; a4=0.0; a5=0.0; a6=0.0; a7=0.0;
-#if QT_BLOCK_ELEMS == 256
+#if defined(QT_Q6K)
+    int sub = lane & 15, n_ = sub >> 3, qidx = sub & 7;
+    int npb = sz >> 4, myp = lane >> 4, nb = cols >> 8;
+    int xoff = (n_ << 7) + (qidx << 2);
+    int sh = (qidx >> 2) * 8;
+    for(int b = myp; b < nb; b += npb){
+        int bb = rb + b * QT_BLOCK_BYTES;
+        int q = bb >> 2;
+        int ql_w = q + (n_ << 4) + qidx;
+        int qh_w = q + 32 + (n_ << 3) + qidx;
+        int sc_w = q + 48 + (n_ << 1);
+        uint qla, qlb, qh, sc0, sc1;
+        float d;
+        if((bb & 2) == 0){
+            qla = qw_word(ql_w); qlb = qw_word(ql_w + 8);
+            qh  = qw_word(qh_w);
+            sc0 = qw_word(sc_w); sc1 = qw_word(sc_w + 1);
+            d   = unpackHalf2x16(qw_word(q + 52)).x;
+        }else{
+            qla = (qw_word(ql_w)     >> 16u) | (qw_word(ql_w + 1) << 16u);
+            qlb = (qw_word(ql_w + 8) >> 16u) | (qw_word(ql_w + 9) << 16u);
+            qh  = (qw_word(qh_w)     >> 16u) | (qw_word(qh_w + 1) << 16u);
+            uint sw0 = qw_word(sc_w), sw1 = qw_word(sc_w + 1), sw2 = qw_word(sc_w + 2);
+            sc0 = (sw0 >> 16u) | (sw1 << 16u); sc1 = (sw1 >> 16u) | (sw2 << 16u);
+            d   = (n_ == 1) ? unpackHalf2x16(sw2).y : unpackHalf2x16(qw_word(q + 52)).y;
+        }
+        float s0 = d * float(bitfieldExtract(int(sc0), sh,      8));
+        float s1 = d * float(bitfieldExtract(int(sc0), sh + 16, 8));
+        float s2 = d * float(bitfieldExtract(int(sc1), sh,      8));
+        float s3 = d * float(bitfieldExtract(int(sc1), sh + 16, 8));
+        uint v0 = ( qla        & 0x0F0F0F0Fu) | (( qh        & 0x03030303u) << 4u);
+        uint v1 = ( qlb        & 0x0F0F0F0Fu) | (((qh >> 2u) & 0x03030303u) << 4u);
+        uint v2 = ((qla >> 4u) & 0x0F0F0F0Fu) | (((qh >> 4u) & 0x03030303u) << 4u);
+        uint v3 = ((qlb >> 4u) & 0x0F0F0F0Fu) | (((qh >> 6u) & 0x03030303u) << 4u);
+        vec4 w0 = s0 * (vec4(float(v0 & 63u), float((v0>>8u)&63u), float((v0>>16u)&63u), float((v0>>24u)&63u)) - 32.0);
+        vec4 w1 = s1 * (vec4(float(v1 & 63u), float((v1>>8u)&63u), float((v1>>16u)&63u), float((v1>>24u)&63u)) - 32.0);
+        vec4 w2 = s2 * (vec4(float(v2 & 63u), float((v2>>8u)&63u), float((v2>>16u)&63u), float((v2>>24u)&63u)) - 32.0);
+        vec4 w3 = s3 * (vec4(float(v3 & 63u), float((v3>>8u)&63u), float((v3>>16u)&63u), float((v3>>24u)&63u)) - 32.0);
+        int off = (b << 8) + xoff;
+        int i;
+        i=xb0+off; a0 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+32],x[i+33],x[i+34],x[i+35]))+dot(w2,vec4(x[i+64],x[i+65],x[i+66],x[i+67]))+dot(w3,vec4(x[i+96],x[i+97],x[i+98],x[i+99]));
+        if(cnt>1){ i=xb1+off; a1 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+32],x[i+33],x[i+34],x[i+35]))+dot(w2,vec4(x[i+64],x[i+65],x[i+66],x[i+67]))+dot(w3,vec4(x[i+96],x[i+97],x[i+98],x[i+99])); }
+        if(cnt>2){ i=xb2+off; a2 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+32],x[i+33],x[i+34],x[i+35]))+dot(w2,vec4(x[i+64],x[i+65],x[i+66],x[i+67]))+dot(w3,vec4(x[i+96],x[i+97],x[i+98],x[i+99])); }
+        if(cnt>3){ i=xb3+off; a3 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+32],x[i+33],x[i+34],x[i+35]))+dot(w2,vec4(x[i+64],x[i+65],x[i+66],x[i+67]))+dot(w3,vec4(x[i+96],x[i+97],x[i+98],x[i+99])); }
+        if(cnt>4){ i=xb4+off; a4 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+32],x[i+33],x[i+34],x[i+35]))+dot(w2,vec4(x[i+64],x[i+65],x[i+66],x[i+67]))+dot(w3,vec4(x[i+96],x[i+97],x[i+98],x[i+99])); }
+        if(cnt>5){ i=xb5+off; a5 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+32],x[i+33],x[i+34],x[i+35]))+dot(w2,vec4(x[i+64],x[i+65],x[i+66],x[i+67]))+dot(w3,vec4(x[i+96],x[i+97],x[i+98],x[i+99])); }
+        if(cnt>6){ i=xb6+off; a6 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+32],x[i+33],x[i+34],x[i+35]))+dot(w2,vec4(x[i+64],x[i+65],x[i+66],x[i+67]))+dot(w3,vec4(x[i+96],x[i+97],x[i+98],x[i+99])); }
+        if(cnt>7){ i=xb7+off; a7 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+32],x[i+33],x[i+34],x[i+35]))+dot(w2,vec4(x[i+64],x[i+65],x[i+66],x[i+67]))+dot(w3,vec4(x[i+96],x[i+97],x[i+98],x[i+99])); }
+    }
+#elif QT_BLOCK_ELEMS == 256
     int sub = lane & 31, npb = sz >> 5, myp = lane >> 5, nb = cols >> 8, c0 = sub << 3;
     for(int b = myp; b < nb; b += npb){
         float w0,w1,w2,w3,w4,w5,w6,w7;
@@ -320,20 +369,36 @@ void row_dot_m8(int rb, int cols, int cnt, int lane, int sz,
         if(cnt>7){ i=xb7+off; a7 += w0*x[i]+w1*x[i+1]+w2*x[i+2]+w3*x[i+3]+w4*x[i+4]+w5*x[i+5]+w6*x[i+6]+w7*x[i+7]; }
     }
 #elif defined(QT_Q8_0)
-    int sub = lane & 7, npb = sz >> 3, myp = lane >> 3, nb = cols >> 5, c0 = sub << 2;
+    int sub = lane & 3, npb = sz >> 2, myp = lane >> 2, nb = cols >> 5, c0 = sub << 3;
     for(int b = myp; b < nb; b += npb){
-        float w0,w1,w2,w3;
-        decode4_q8(rb + b * QT_BLOCK_BYTES, sub, w0,w1,w2,w3);
+        int bb = rb + b * QT_BLOCK_BYTES;
+        int q = bb >> 2;
+        float d;
+        uint q0, q1;
+        if((bb & 2) == 0){
+            uint wd = qw_word(q); d = unpackHalf2x16(wd).x;
+            int wq = q + (sub << 1);
+            uint wa = (sub == 0) ? wd : qw_word(wq);
+            uint wb = qw_word(wq + 1), wc = qw_word(wq + 2);
+            q0 = (wa >> 16u) | (wb << 16u); q1 = (wb >> 16u) | (wc << 16u);
+        }else{
+            d = unpackHalf2x16(qw_word(q)).y;
+            int wq = q + 1 + (sub << 1);
+            q0 = qw_word(wq); q1 = qw_word(wq + 1);
+        }
+        int i0 = int(q0), i1 = int(q1);
+        vec4 w0 = d * vec4(float(bitfieldExtract(i0,0,8)), float(bitfieldExtract(i0,8,8)), float(bitfieldExtract(i0,16,8)), float(bitfieldExtract(i0,24,8)));
+        vec4 w1 = d * vec4(float(bitfieldExtract(i1,0,8)), float(bitfieldExtract(i1,8,8)), float(bitfieldExtract(i1,16,8)), float(bitfieldExtract(i1,24,8)));
         int off = (b << 5) + c0;
         int i;
-        i=xb0+off; a0 += w0*x[i]+w1*x[i+1]+w2*x[i+2]+w3*x[i+3];
-        if(cnt>1){ i=xb1+off; a1 += w0*x[i]+w1*x[i+1]+w2*x[i+2]+w3*x[i+3]; }
-        if(cnt>2){ i=xb2+off; a2 += w0*x[i]+w1*x[i+1]+w2*x[i+2]+w3*x[i+3]; }
-        if(cnt>3){ i=xb3+off; a3 += w0*x[i]+w1*x[i+1]+w2*x[i+2]+w3*x[i+3]; }
-        if(cnt>4){ i=xb4+off; a4 += w0*x[i]+w1*x[i+1]+w2*x[i+2]+w3*x[i+3]; }
-        if(cnt>5){ i=xb5+off; a5 += w0*x[i]+w1*x[i+1]+w2*x[i+2]+w3*x[i+3]; }
-        if(cnt>6){ i=xb6+off; a6 += w0*x[i]+w1*x[i+1]+w2*x[i+2]+w3*x[i+3]; }
-        if(cnt>7){ i=xb7+off; a7 += w0*x[i]+w1*x[i+1]+w2*x[i+2]+w3*x[i+3]; }
+        i=xb0+off; a0 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+4],x[i+5],x[i+6],x[i+7]));
+        if(cnt>1){ i=xb1+off; a1 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+4],x[i+5],x[i+6],x[i+7])); }
+        if(cnt>2){ i=xb2+off; a2 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+4],x[i+5],x[i+6],x[i+7])); }
+        if(cnt>3){ i=xb3+off; a3 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+4],x[i+5],x[i+6],x[i+7])); }
+        if(cnt>4){ i=xb4+off; a4 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+4],x[i+5],x[i+6],x[i+7])); }
+        if(cnt>5){ i=xb5+off; a5 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+4],x[i+5],x[i+6],x[i+7])); }
+        if(cnt>6){ i=xb6+off; a6 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+4],x[i+5],x[i+6],x[i+7])); }
+        if(cnt>7){ i=xb7+off; a7 += dot(w0,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(w1,vec4(x[i+4],x[i+5],x[i+6],x[i+7])); }
     }
 #else
     int sub = lane & 15, npb = sz >> 4, myp = lane >> 4, nb = cols >> 5;
@@ -557,6 +622,132 @@ void main(){
 }
 )";
 
+// 2b. Cache-aware Grouped MoE Fused Gate+Up+SiLU GEMM (bindings: 0=O, 1=X, 2=W, 3=TILES, 4=ITEMS, 5=WPOOL, 6=CMAP)
+static const char* glsl_gemm_expert_gu_fused_c_body = R"(
+layout(local_size_x=256) in;
+layout(set=0,binding=0) writeonly buffer O { float outv[]; };
+layout(set=0,binding=1) readonly buffer X { float x[]; };
+layout(set=0,binding=3) readonly buffer TILES { ivec4 tiles[]; };
+layout(set=0,binding=4) readonly buffer ITEMS { ivec2 items[]; };
+layout(push_constant) uniform PC {
+    int base_gate; int base_up; int rows; int cols; int top;
+    int cmap_base; int slot_bytes; int pool_off_gate; int pool_off_up;
+};
+%%BDOT%%
+void main(){
+    int tile_id = int(gl_WorkGroupID.y);
+    if(tile_id >= tiles[0].x) return;
+    init_iq_tables();
+    int row = int(gl_WorkGroupID.x) * int(gl_NumSubgroups) + int(gl_SubgroupID);
+    if(row >= rows) return;
+    ivec4 tl = tiles[1 + tile_id];
+    int eid = tl.x, off = tl.y, cnt = tl.z;
+    int lane = int(gl_SubgroupInvocationID), sz = int(gl_SubgroupSize);
+    ivec2 it0 = items[off];
+    ivec2 it1 = (cnt>1) ? items[off+1] : it0;
+    ivec2 it2 = (cnt>2) ? items[off+2] : it0;
+    ivec2 it3 = (cnt>3) ? items[off+3] : it0;
+    ivec2 it4 = (cnt>4) ? items[off+4] : it0;
+    ivec2 it5 = (cnt>5) ? items[off+5] : it0;
+    ivec2 it6 = (cnt>6) ? items[off+6] : it0;
+    ivec2 it7 = (cnt>7) ? items[off+7] : it0;
+    int stride = (cols / QT_BLOCK_ELEMS) * QT_BLOCK_BYTES;
+    int cslot = cmap[cmap_base + eid];
+    float g0,g1,g2,g3,g4,g5,g6,g7;
+    float u0,u1,u2,u3,u4,u5,u6,u7;
+    if(cslot >= 0){
+        int pb = cslot * slot_bytes;
+        p_row_dot_m8(pb + pool_off_gate + row * stride, cols, cnt, lane, sz,
+                     it0.x*cols, it1.x*cols, it2.x*cols, it3.x*cols,
+                     it4.x*cols, it5.x*cols, it6.x*cols, it7.x*cols,
+                     g0,g1,g2,g3,g4,g5,g6,g7);
+        p_row_dot_m8(pb + pool_off_up + row * stride, cols, cnt, lane, sz,
+                     it0.x*cols, it1.x*cols, it2.x*cols, it3.x*cols,
+                     it4.x*cols, it5.x*cols, it6.x*cols, it7.x*cols,
+                     u0,u1,u2,u3,u4,u5,u6,u7);
+    }else{
+        int eoff = (eid * rows + row) * stride;
+        row_dot_m8(base_gate + eoff, cols, cnt, lane, sz,
+                   it0.x*cols, it1.x*cols, it2.x*cols, it3.x*cols,
+                   it4.x*cols, it5.x*cols, it6.x*cols, it7.x*cols,
+                   g0,g1,g2,g3,g4,g5,g6,g7);
+        row_dot_m8(base_up + eoff, cols, cnt, lane, sz,
+                   it0.x*cols, it1.x*cols, it2.x*cols, it3.x*cols,
+                   it4.x*cols, it5.x*cols, it6.x*cols, it7.x*cols,
+                   u0,u1,u2,u3,u4,u5,u6,u7);
+    }
+    if(subgroupElect()){
+        outv[(it0.x * top + it0.y) * rows + row] = (g0 / (1.0 + exp(-g0))) * u0;
+        if(cnt>1) outv[(it1.x * top + it1.y) * rows + row] = (g1 / (1.0 + exp(-g1))) * u1;
+        if(cnt>2) outv[(it2.x * top + it2.y) * rows + row] = (g2 / (1.0 + exp(-g2))) * u2;
+        if(cnt>3) outv[(it3.x * top + it3.y) * rows + row] = (g3 / (1.0 + exp(-g3))) * u3;
+        if(cnt>4) outv[(it4.x * top + it4.y) * rows + row] = (g4 / (1.0 + exp(-g4))) * u4;
+        if(cnt>5) outv[(it5.x * top + it5.y) * rows + row] = (g5 / (1.0 + exp(-g5))) * u5;
+        if(cnt>6) outv[(it6.x * top + it6.y) * rows + row] = (g6 / (1.0 + exp(-g6))) * u6;
+        if(cnt>7) outv[(it7.x * top + it7.y) * rows + row] = (g7 / (1.0 + exp(-g7))) * u7;
+    }
+}
+)";
+
+// 4b. Cache-aware Grouped MoE Weighted Down GEMM (bindings: 0=O, 1=X, 2=W, 3=TILES, 4=ITEMS, 5=RW, 6=WPOOL, 7=CMAP)
+static const char* glsl_gemm_expert_down_c_body = R"(
+layout(local_size_x=256) in;
+layout(set=0,binding=0) writeonly buffer O { float outv[]; };
+layout(set=0,binding=1) readonly buffer X { float x[]; };
+layout(set=0,binding=3) readonly buffer TILES { ivec4 tiles[]; };
+layout(set=0,binding=4) readonly buffer ITEMS { ivec2 items[]; };
+layout(set=0,binding=5) readonly buffer RW { float rw[]; };
+layout(push_constant) uniform PC {
+    int base_byte; int rows; int cols; int top;
+    int cmap_base; int slot_bytes; int pool_off_down; int unused;
+};
+%%BDOT%%
+void main(){
+    int tile_id = int(gl_WorkGroupID.y);
+    if(tile_id >= tiles[0].x) return;
+    init_iq_tables();
+    int row = int(gl_WorkGroupID.x) * int(gl_NumSubgroups) + int(gl_SubgroupID);
+    if(row >= rows) return;
+    ivec4 tl = tiles[1 + tile_id];
+    int eid = tl.x, off = tl.y, cnt = tl.z;
+    int lane = int(gl_SubgroupInvocationID), sz = int(gl_SubgroupSize);
+    ivec2 it0 = items[off];
+    ivec2 it1 = (cnt>1) ? items[off+1] : it0;
+    ivec2 it2 = (cnt>2) ? items[off+2] : it0;
+    ivec2 it3 = (cnt>3) ? items[off+3] : it0;
+    ivec2 it4 = (cnt>4) ? items[off+4] : it0;
+    ivec2 it5 = (cnt>5) ? items[off+5] : it0;
+    ivec2 it6 = (cnt>6) ? items[off+6] : it0;
+    ivec2 it7 = (cnt>7) ? items[off+7] : it0;
+    int p0 = it0.x*top+it0.y, p1 = it1.x*top+it1.y, p2 = it2.x*top+it2.y, p3 = it3.x*top+it3.y;
+    int p4 = it4.x*top+it4.y, p5 = it5.x*top+it5.y, p6 = it6.x*top+it6.y, p7 = it7.x*top+it7.y;
+    int stride = (cols / QT_BLOCK_ELEMS) * QT_BLOCK_BYTES;
+    int cslot = cmap[cmap_base + eid];
+    float a0,a1,a2,a3,a4,a5,a6,a7;
+    if(cslot >= 0){
+        int rb = cslot * slot_bytes + pool_off_down + row * stride;
+        p_row_dot_m8(rb, cols, cnt, lane, sz,
+                     p0*cols, p1*cols, p2*cols, p3*cols, p4*cols, p5*cols, p6*cols, p7*cols,
+                     a0,a1,a2,a3,a4,a5,a6,a7);
+    }else{
+        int rb = base_byte + (eid * rows + row) * stride;
+        row_dot_m8(rb, cols, cnt, lane, sz,
+                   p0*cols, p1*cols, p2*cols, p3*cols, p4*cols, p5*cols, p6*cols, p7*cols,
+                   a0,a1,a2,a3,a4,a5,a6,a7);
+    }
+    if(subgroupElect()){
+        outv[p0 * rows + row] = a0 * rw[p0];
+        if(cnt>1) outv[p1 * rows + row] = a1 * rw[p1];
+        if(cnt>2) outv[p2 * rows + row] = a2 * rw[p2];
+        if(cnt>3) outv[p3 * rows + row] = a3 * rw[p3];
+        if(cnt>4) outv[p4 * rows + row] = a4 * rw[p4];
+        if(cnt>5) outv[p5 * rows + row] = a5 * rw[p5];
+        if(cnt>6) outv[p6 * rows + row] = a6 * rw[p6];
+        if(cnt>7) outv[p7 * rows + row] = a7 * rw[p7];
+    }
+}
+)";
+
 // 5. Batched quantized embed (reuses block decoders directly).
 // Bindings (3): 0=O ([M, streams, dim]), 1=W (via QW_BINDING=1), 2=TOKS ([M])
 // Grid: (1, M, 1), local_size_x = 256.
@@ -741,7 +932,9 @@ static std::string build_unified_quant_batch_shader36(const std::string& iq_tabl
                                                       const char* body,
                                                       uint32_t ty,
                                                       bool use_subgroups,
-                                                      int w_binding = 2) {
+                                                      int w_binding = 2,
+                                                      int pool_binding = -1,
+                                                      int map_binding = -1) {
     const char* def = qt_define_for_type36(ty);
     if (!def) throw std::runtime_error("unsupported batched quant shader type " + std::to_string(ty));
     std::string out = "#version 450\n";
@@ -751,15 +944,57 @@ static std::string build_unified_quant_batch_shader36(const std::string& iq_tabl
     }
     out += std::string("#define ") + def + " 1\n";
     out += "#define QW_BINDING " + std::to_string(w_binding) + "\n";
+    if (pool_binding >= 0 && map_binding >= 0) {
+        out += "#define QW_CACHE_POOL 1\n";
+        out += "#define QW_POOL_BINDING " + std::to_string(pool_binding) + "\n";
+        out += "#define QW_MAP_BINDING "  + std::to_string(map_binding)  + "\n";
+    }
     if (qt_needs_iq_tables_file36(ty)) out += iq_tables;
     if (ty == GGML_TYPE_IQ2_XS) out += glsl_iq2xs_tables;
     if (ty == GGML_TYPE_IQ1_M)  out += build_iq1s_glsl_table36();
     out += glsl_quant_helpers_unified;
     out += glsl_quant_decode_helpers;
+    std::string bdot(glsl_quant_batch_dot8);
+    if (pool_binding >= 0 && map_binding >= 0 && use_subgroups) {
+        std::string h(glsl_quant_helpers_unified);
+        const size_t h0 = h.find("uint get_byte_w");
+        const size_t h1 = h.find("#if defined(QT_IQ2XXS)");
+        if (h0 != std::string::npos && h1 != std::string::npos && h1 > h0) {
+            std::string pcode = h.substr(h0, h1 - h0) + "\n"
+                              + std::string(glsl_quant_decode_helpers) + "\n"
+                              + std::string(glsl_quant_batch_dot8);
+            auto rename_fn = [](std::string& s, const char* from, const char* to) {
+                const size_t flen = strlen(from), tlen = strlen(to);
+                auto is_id = [](char ch) {
+                    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                           (ch >= '0' && ch <= '9') || ch == '_';
+                };
+                size_t p = 0;
+                while ((p = s.find(from, p)) != std::string::npos) {
+                    const bool ok_pre = (p == 0) || !is_id(s[p - 1]);
+                    const bool ok_post = (p + flen < s.size()) && (s[p + flen] == '(');
+                    if (ok_pre && ok_post) { s.replace(p, flen, to); p += tlen; }
+                    else { p += flen; }
+                }
+            };
+            rename_fn(pcode, "qw_word",       "qw_word_p");
+            rename_fn(pcode, "get_byte_w",    "p_get_byte_w");
+            rename_fn(pcode, "get_u16_w",     "p_get_u16_w");
+            rename_fn(pcode, "get_u32_w",     "p_get_u32_w");
+            rename_fn(pcode, "half_w",        "p_half_w");
+            rename_fn(pcode, "int8_w",        "p_int8_w");
+            rename_fn(pcode, "scale_min_k4",  "p_scale_min_k4");
+            rename_fn(pcode, "decode8_block", "p_decode8_block");
+            rename_fn(pcode, "decode4_q8",    "p_decode4_q8");
+            rename_fn(pcode, "decode2_nib32", "p_decode2_nib32");
+            rename_fn(pcode, "row_dot_m8",    "p_row_dot_m8");
+            bdot += "\n" + pcode;
+        }
+    }
     std::string b(body);
     const std::string marker = "%%BDOT%%";
     size_t pos = b.find(marker);
-    if (pos != std::string::npos) b.replace(pos, marker.size(), glsl_quant_batch_dot8);
+    if (pos != std::string::npos) b.replace(pos, marker.size(), bdot);
     out += b;
     return out;
 }

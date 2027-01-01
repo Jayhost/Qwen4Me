@@ -801,6 +801,8 @@ public:
         buf.size = (size + 3) & ~3;
         buf.descriptorRange = buf.size;
         buf.properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (getenv("QWEN36_CPU_MISS") && atoi(getenv("QWEN36_CPU_MISS")) != 0)
+            buf.properties |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         if (buf.size == 0) return buf;
         VkBufferCreateInfo bufferInfo{};
         bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -817,10 +819,11 @@ public:
         allocInfo.allocationSize = memRequirements.size;
         try {
             // Prefer non-cached WC GTT (fast GPU PCIe reads + sequential memcpy) and strictly exclude VRAM
+            const bool cpu_miss = (getenv("QWEN36_CPU_MISS") && atoi(getenv("QWEN36_CPU_MISS")) != 0);
             allocInfo.memoryTypeIndex = findMemoryTypeExcluding(
                 memRequirements.memoryTypeBits,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                buf.properties,
+                cpu_miss ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT));
         } catch (...) {
             try {
                 allocInfo.memoryTypeIndex = findMemoryTypeExcluding(
@@ -1535,18 +1538,20 @@ public:
         if (!profiling) return;
         double total = 0;
         for (int i = 0; i < PS_SECTION_COUNT; ++i) total += ps_ns[i];
-        if (total <= 0) return;
+        if (total <= 0 && !ktraceLevel) return;
         static const char* names[PS_SECTION_COUNT] = {
             "embed", "hc_mix(attn)", "token mixer", "hc_mix+combine", "router+shared",
             "experts(vram)", "experts(host)", "finish+combine", "hc head", "lm head", "sampling"
         };
-        fprintf(stderr, "\n[GPU profile] section            total ms    per-call us    calls\n");
-        for (int i = 0; i < PS_SECTION_COUNT; ++i) {
-            if (!ps_hits[i]) continue;
-            fprintf(stderr, "  %-18s %10.2f  %12.1f  %8llu\n", names[i], ps_ns[i] / 1e6,
-                    ps_ns[i] / double(ps_hits[i]) / 1e3, (unsigned long long)ps_hits[i]);
+        if (total > 0) {
+            fprintf(stderr, "\n[GPU profile] section            total ms    per-call us    calls\n");
+            for (int i = 0; i < PS_SECTION_COUNT; ++i) {
+                if (!ps_hits[i]) continue;
+                fprintf(stderr, "  %-18s %10.2f  %12.1f  %8llu\n", names[i], ps_ns[i] / 1e6,
+                        ps_ns[i] / double(ps_hits[i]) / 1e3, (unsigned long long)ps_hits[i]);
+            }
+            fprintf(stderr, "  %-18s %10.2f\n", "TOTAL", total / 1e6);
         }
-        fprintf(stderr, "  %-18s %10.2f\n", "TOTAL", total / 1e6);
         memset(ps_ns, 0, sizeof(ps_ns));
         memset(ps_hits, 0, sizeof(ps_hits));
         if (ktraceLevel) {
@@ -1822,7 +1827,7 @@ public:
 struct Pipes36 {
     VulkanCompute::Pipeline rms, accum_norm, mv16, mv32, embed, qnorm, knorm, vstore;
     VulkanCompute::Pipeline attn, attn_split, attn_reduce;  // FlashDecoding split-KV
-    VulkanCompute::Pipeline conv, qknorm, params, delta, gnorm, top8, silu;
+    VulkanCompute::Pipeline conv, qknorm, params, delta, gnorm, top8, miss_prune, vec_add, silu;
     VulkanCompute::Pipeline exp_gu2, exp_gu3, exp_gu_iq2s;
     VulkanCompute::Pipeline exp_gu_iq3s, exp_gu_iq4xs, exp_gu_iq4nl, exp_gu_iq2xs;
     VulkanCompute::Pipeline down2, down2xxs, down3, down_xxs;
@@ -1855,14 +1860,16 @@ struct Pipes36 {
     VulkanCompute::Pipeline gemmq_b[14];
     VulkanCompute::Pipeline embedq_b[14];
     VulkanCompute::Pipeline exp_gu_fused_b[11];
+    VulkanCompute::Pipeline exp_gu_fused_bc[11];
     VulkanCompute::Pipeline exp_gu_b[11];
     VulkanCompute::Pipeline exp_down_b[11];
+    VulkanCompute::Pipeline exp_down_bc[11];
 
     void destroy(VulkanCompute& v) {
         auto d = [&v](VulkanCompute::Pipeline& p) { v.destroy_pipeline(p); };
         d(rms); d(accum_norm); d(mv16); d(mv32); d(embed); d(qnorm); d(knorm); d(vstore);
         d(attn); d(attn_split); d(attn_reduce);
-        d(conv); d(qknorm); d(params); d(delta); d(gnorm); d(top8); d(silu);
+        d(conv); d(qknorm); d(params); d(delta); d(gnorm); d(top8); d(miss_prune); d(silu);
         d(exp_gu2); d(exp_gu3); d(exp_gu_iq2s); d(exp_gu_iq3s); d(exp_gu_iq4xs); d(exp_gu_iq4nl); d(exp_gu_iq2xs);
         d(down2); d(down2xxs); d(down3); d(down_xxs); d(down_iq4xs); d(down_iq4nl); d(down_iq2xs);
         d(exp_gu_q4k); d(exp_gu_q5k); d(exp_gu_q6k); d(exp_gu_iq1m);
@@ -1889,8 +1896,10 @@ struct Pipes36 {
         for (auto& p : gemmq_b) d(p);
         for (auto& p : embedq_b) d(p);
         for (auto& p : exp_gu_fused_b) d(p);
+        for (auto& p : exp_gu_fused_bc) d(p);
         for (auto& p : exp_gu_b) d(p);
         for (auto& p : exp_down_b) d(p);
+        for (auto& p : exp_down_bc) d(p);
     }
 };
 
@@ -1929,6 +1938,8 @@ static VulkanCompute& vk_ref36() {
 #define p36_delta           (g_pipes36[g_dev36].delta)
 #define p36_gnorm           (g_pipes36[g_dev36].gnorm)
 #define p36_top8            (g_pipes36[g_dev36].top8)
+#define p36_miss_prune        (g_pipes36[g_dev36].miss_prune)
+#define p36_vec_add           (g_pipes36[g_dev36].vec_add)
 #define p36_silu            (g_pipes36[g_dev36].silu)
 #define p36_exp_gu2         (g_pipes36[g_dev36].exp_gu2)
 #define p36_exp_gu3         (g_pipes36[g_dev36].exp_gu3)
@@ -2011,5 +2022,7 @@ static VulkanCompute& vk_ref36() {
 #define p36_gemmq_b           (g_pipes36[g_dev36].gemmq_b)
 #define p36_embedq_b          (g_pipes36[g_dev36].embedq_b)
 #define p36_exp_gu_fused_b    (g_pipes36[g_dev36].exp_gu_fused_b)
+#define p36_exp_gu_fused_bc   (g_pipes36[g_dev36].exp_gu_fused_bc)
 #define p36_exp_gu_b          (g_pipes36[g_dev36].exp_gu_b)
 #define p36_exp_down_b        (g_pipes36[g_dev36].exp_down_b)
+#define p36_exp_down_bc       (g_pipes36[g_dev36].exp_down_bc)

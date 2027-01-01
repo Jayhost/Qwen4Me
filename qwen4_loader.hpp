@@ -704,13 +704,14 @@ struct Shard36 {
         size_t slots = 0;
         size_t used = 0;
         size_t off[3] = {0, 0, 0};
+        VulkanBuffer pool;
         int layer_count = 0;
         std::vector<int32_t> slot_key;
         std::vector<uint64_t> slot_tick;
     };
     int cache_tier_count = 0;
     size_t cache_pool_bytes = 0;
-    CacheTier36 cache_tiers[2];
+    CacheTier36 cache_tiers[4];
     struct CachePromote36 { int layer; int eid; int slot; int old_key; };
     size_t cache_used = 0;
     uint64_t cache_tick = 0;
@@ -754,7 +755,7 @@ struct Mtp36 {
     VulkanBuffer hc_head_norm, hc_head_down, hc_head_up;
     bool hc_head_w16 = false;
     VulkanBuffer key_cache, value_cache;
-    VulkanBuffer eh_cat, x_hc_save, emb_tmp;
+    VulkanBuffer eh_cat, x_hc_save, emb_tmp, verify_tokens_host, verify_logits;
     VulkanCompute::Pipeline* p_eh_proj = nullptr;
     VulkanCompute::Pipeline* p_head_lo = nullptr;
     VulkanCompute::Pipeline* p_head_gm = nullptr;
@@ -1310,8 +1311,8 @@ static void place_expert_layers36(Transformer36& t) {
             if (const char* ce = getenv("QWEN36_EXPERT_CACHE_MB")) {
                 long mb = atol(ce);
                 if (mb > 0) {
-                    // Keep <= 2000 MiB so signed 32-bit GLSL byte offsets never overflow
-                    mb = std::min<long>(mb, 2000);
+                    // Multi-bank pool splits >1950 MiB tiers automatically
+                    mb = std::min<long>(mb, 7000);
                     cacheReserve = (VkDeviceSize)mb * 1024ull * 1024ull;
                 }
             } else if (t.shards.size() == 1 && !vk.isPolaris &&
@@ -1404,8 +1405,10 @@ static void place_expert_layers36(Transformer36& t) {
                                 drop_gguf_cache36(t, tsh, foff, aw.tensor_bytes[i]);
                             }
                             hostCopySec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
-                            vkUnmapMemory(vk.device, gtt.memory);
-                            gtt.mapped = nullptr;
+                            if (!(getenv("QWEN36_CPU_MISS") && atoi(getenv("QWEN36_CPU_MISS")) != 0)) {
+                                vkUnmapMemory(vk.device, gtt.memory);
+                                gtt.mapped = nullptr;
+                            }
                             w.expert_file = gtt;
                             for (int i = 0; i < 3; ++i) w.expert_tensor_off[i] = aw.slot_off[i];
                             hostBytesUsed += (uint64_t)aw.compact_bytes;
@@ -1485,7 +1488,7 @@ static void place_expert_layers36(Transformer36& t) {
             }
             if (!hostLayers.empty() && maxExp > 0) {
                 const bool twoTier = (maxExp > minExp + (maxExp / 16));
-                const size_t midExp = minExp + (maxExp - minExp) / 2;
+                const size_t midExp = minExp + (minExp / 12);
                 const int nTiers = twoTier ? 2 : 1;
                 size_t tMaxSlice[2][3] = {{0, 0, 0}, {0, 0, 0}};
                 int tCount[2] = {0, 0};
@@ -1512,8 +1515,13 @@ static void place_expert_layers36(Transformer36& t) {
                     ? (VkDeviceSize)(192 - headroomMb) * 1024ull * 1024ull : 0;
                 const VkDeviceSize poolReserve = (stateReserve > dropBytes) ? (stateReserve - dropBytes) : stateReserve;
                 VkDeviceSize budget = (curFree > poolReserve) ? (curFree - poolReserve) : 0;
-                budget = std::min<VkDeviceSize>(budget, 2000ull * 1024ull * 1024ull);
-                size_t tSlots[2] = {0, 0};
+                const uint64_t kMaxBankBytes = 1950ull * 1024ull * 1024ull;
+                size_t tSlots[4] = {0, 0, 0, 0};
+                size_t bSlotBytes[4] = {tSlotBytes[0], tSlotBytes[1], 0, 0};
+                size_t bOff[4][3] = {{tOff[0][0], tOff[0][1], tOff[0][2]},
+                                     {tOff[1][0], tOff[1][1], tOff[1][2]},
+                                     {0, 0, 0}, {0, 0, 0}};
+                int bCount[4] = {tCount[0], tCount[1], 0, 0};
                 if (nTiers == 1) {
                     tSlots[0] = (size_t)(budget / (VkDeviceSize)tSlotBytes[0]);
                 } else {
@@ -1529,45 +1537,73 @@ static void place_expert_layers36(Transformer36& t) {
                         ? (budget - used0 - (uint64_t)tSlots[1] * (uint64_t)tSlotBytes[1]) : 0;
                     tSlots[0] += (size_t)(rem / (uint64_t)tSlotBytes[0]);
                 }
-                for (int attempt = 0; attempt < 3 && (tSlots[0] + tSlots[1]) > 0; ++attempt) {
-                    const size_t base0 = 0;
-                    const size_t base1 = a256(tSlots[0] * tSlotBytes[0]);
-                    const VkDeviceSize totalBytes = (VkDeviceSize)(base1 + tSlots[1] * tSlotBytes[1]);
-                    if (totalBytes == 0) break;
-                    try {
-                        shd.s.expert_vram_pool = vk.create_device_buffer(totalBytes);
-                        shd.cache_tier_count = nTiers;
-                        shd.cache_pool_bytes = (size_t)totalBytes;
-                        for (int ti = 0; ti < nTiers; ++ti) {
-                            auto& ct = shd.cache_tiers[ti];
-                            ct.base_byte = (ti == 0) ? base0 : base1;
-                            ct.slot_bytes = tSlotBytes[ti];
-                            ct.slots = tSlots[ti];
-                            ct.used = 0;
-                            ct.layer_count = tCount[ti];
-                            for (int i = 0; i < 3; ++i) ct.off[i] = tOff[ti][i];
+                // Split any tier > 1950 MiB into 2 banks so signed int shader offsets stay < 2 GiB
+                int nBanks = nTiers;
+                for (int ti = 0; ti < nTiers && nBanks < 4; ++ti) {
+                    if ((uint64_t)tSlots[ti] * (uint64_t)bSlotBytes[ti] > kMaxBankBytes && bCount[ti] >= 2) {
+                        const int nb = nBanks++;
+                        const size_t sA = tSlots[ti] / 2;
+                        const size_t sB = tSlots[ti] - sA;
+                        tSlots[ti] = sA; tSlots[nb] = sB;
+                        bSlotBytes[nb] = bSlotBytes[ti];
+                        for (int i = 0; i < 3; ++i) bOff[nb][i] = bOff[ti][i];
+                        int seen = 0, half = bCount[ti] / 2;
+                        bCount[ti] = 0; bCount[nb] = 0;
+                        for (int l = shd.layer_begin; l < shd.layer_end; ++l) {
+                            auto& wl = t.weights.layer[(size_t)l];
+                            if (wl.expert_source != 1 || wl.cache_tier != ti) continue;
+                            if (seen++ >= half) { wl.cache_tier = nb; ++bCount[nb]; }
+                            else { ++bCount[ti]; }
                         }
-                        for (int i = 0; i < 3; ++i) shd.cache_off[i] = tOff[0][i];
-                        shd.cache_slot_bytes = tSlotBytes[0];
-                        shd.cache_slots = tSlots[0] + tSlots[1];
-                        if (nTiers == 2) {
-                            fprintf(stderr, "[GPU %d] expert VRAM pool: %.1f MiB (%zu slots: T0 %zu@%.2f MiB/%dL + T1 %zu@%.2f MiB/%dL).\n",
-                                    shd.device_index, double(totalBytes) / (1024.0 * 1024.0),
-                                    shd.cache_slots,
-                                    tSlots[0], double(tSlotBytes[0]) / (1024.0 * 1024.0), tCount[0],
-                                    tSlots[1], double(tSlotBytes[1]) / (1024.0 * 1024.0), tCount[1]);
-                        } else {
-                            fprintf(stderr, "[GPU %d] expert VRAM pool: %.1f MiB (%zu slots @ %.2f MiB/exp for %d host layers).\n",
-                                    shd.device_index, double(totalBytes) / (1024.0 * 1024.0),
-                                    tSlots[0], double(tSlotBytes[0]) / (1024.0 * 1024.0), tCount[0]);
-                        }
-                        break;
-                    } catch (const std::exception& e) {
-                        fprintf(stderr, "[GPU %d] expert VRAM pool alloc (%zu slots) failed (%s); shrinking.\n",
-                                shd.device_index, tSlots[0] + tSlots[1], e.what());
-                        tSlots[0] = (tSlots[0] * 8) / 10;
-                        tSlots[1] = (tSlots[1] * 8) / 10;
                     }
+                }
+                for (int bi = 0; bi < nBanks; ++bi) {
+                    const size_t maxS = (size_t)(kMaxBankBytes / (uint64_t)bSlotBytes[bi]);
+                    if (tSlots[bi] > maxS) tSlots[bi] = maxS;
+                }
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    size_t sumSlots = 0;
+                    for (int bi = 0; bi < nBanks; ++bi) sumSlots += tSlots[bi];
+                    if (sumSlots == 0) break;
+                    VkDeviceSize totalBytes = 0;
+                    bool ok = true;
+                    for (int bi = 0; bi < nBanks; ++bi) {
+                        const VkDeviceSize bankBytes = (VkDeviceSize)((uint64_t)tSlots[bi] * (uint64_t)bSlotBytes[bi]);
+                        if (bankBytes == 0) continue;
+                        try {
+                            shd.cache_tiers[bi].pool = vk.create_device_buffer(bankBytes);
+                            totalBytes += bankBytes;
+                        } catch (const std::exception& e) {
+                            fprintf(stderr, "[GPU %d] expert VRAM pool bank %d (%zu slots) failed (%s); shrinking.\n",
+                                    shd.device_index, bi, tSlots[bi], e.what());
+                            for (int k = 0; k < bi; ++k) { vk.destroy_buffer(shd.cache_tiers[k].pool); }
+                            for (int k = 0; k < nBanks; ++k) tSlots[k] = (tSlots[k] * 8) / 10;
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) continue;
+                    shd.cache_tier_count = nBanks;
+                    shd.cache_pool_bytes = (size_t)totalBytes;
+                    shd.cache_slots = sumSlots;
+                    for (int bi = 0; bi < nBanks; ++bi) {
+                        auto& ct = shd.cache_tiers[bi];
+                        ct.base_byte = 0;
+                        ct.slot_bytes = bSlotBytes[bi];
+                        ct.slots = tSlots[bi];
+                        ct.used = 0;
+                        ct.layer_count = bCount[bi];
+                        for (int i = 0; i < 3; ++i) ct.off[i] = bOff[bi][i];
+                    }
+                    for (int i = 0; i < 3; ++i) shd.cache_off[i] = bOff[0][i];
+                    shd.cache_slot_bytes = bSlotBytes[0];
+                    fprintf(stderr, "[GPU %d] expert VRAM pool: %.1f MiB (%zu slots across %d bank(s):",
+                            shd.device_index, double(totalBytes) / (1024.0 * 1024.0), shd.cache_slots, nBanks);
+                    for (int bi = 0; bi < nBanks; ++bi)
+                        fprintf(stderr, "%s B%d %zu@%.2f MiB/%dL", bi ? " +" : "", bi,
+                                tSlots[bi], double(bSlotBytes[bi]) / (1024.0 * 1024.0), bCount[bi]);
+                    fprintf(stderr, ").\n");
+                    break;
                 }
             }
         }
@@ -1868,7 +1904,7 @@ static void load_mtp_static_weights36(Transformer36& t, size_t shard_ordinal) {
     w.has_ple = false;
     w.ple_slot = -1;
     const std::string b = "blk." + std::to_string(ml) + ".";
-    const bool raw_l = c.quant_static && !(getenv("QWEN36_MTP_F16_STATIC") && atoi(getenv("QWEN36_MTP_F16_STATIC")) != 0);
+    const bool raw_l = c.quant_static && (getenv("QWEN36_MTP_QUANT_STATIC") && atoi(getenv("QWEN36_MTP_QUANT_STATIC")) != 0);
     auto load_norm_or_ones = [&](const std::string& name, int width) -> VulkanBuffer {
         if (t.tensors.count(name)) return upload_f32_36(t, name);
         VulkanBuffer buf = vk.create_host_buffer((size_t)width * 4);
@@ -2634,18 +2670,19 @@ static void build_descriptor_caches36(Transformer36& t) {
                 dc.use_expert_cache = (w.expert_source == 1 && w.cache_tier >= 0 &&
                                        w.cache_tier < shd.cache_tier_count &&
                                        shd.cache_tiers[w.cache_tier].slots > 0 &&
-                                       s.expert_vram_pool.handle != VK_NULL_HANDLE &&
+                                       shd.cache_tiers[w.cache_tier].pool.handle != VK_NULL_HANDLE &&
                                        s.expert_cache_map.handle != VK_NULL_HANDLE &&
                                        dc.gu_fused_index >= 0 && down_idx >= 0);
                 if (dc.use_expert_cache) {
+                    VulkanBuffer* bank_pool = &shd.cache_tiers[w.cache_tier].pool;
                     dc.p_exp_gu_fused  = &p36_exp_gu_fused_c[dc.gu_fused_index];
                     dc.ds_exp_gu_fused = vk.get_descriptor_set(*dc.p_exp_gu_fused,
                         {&s.expert_gate, ffn_in, &w.expert_file, &s.route_ids,
-                         &s.expert_vram_pool, &s.expert_cache_map});
+                         bank_pool, &s.expert_cache_map});
                     dc.p_exp_down      = &p36_exp_down_c[down_idx];
                     dc.ds_exp_down     = vk.get_descriptor_set(*dc.p_exp_down,
                         {&s.routed, &s.expert_gate, down_w, &s.route_ids, &s.route_weights,
-                         &s.expert_vram_pool, &s.expert_cache_map});
+                         bank_pool, &s.expert_cache_map});
                 } else {
                     if (dc.gu_fused_index >= 0) {
                         dc.p_exp_gu_fused  = &p36_exp_gu_fused[dc.gu_fused_index];
@@ -2928,6 +2965,8 @@ static void alloc_state36(Transformer36& t) {
             m.eh_cat      = D((size_t)c.hc_streams * (size_t)(2 * c.dim));
             m.x_hc_save   = D((size_t)c.dim * (size_t)c.hc_streams);
             m.emb_tmp     = D((size_t)c.dim);
+            m.verify_tokens_host = vk.create_host_buffer((VkDeviceSize)PREFILL_BATCH_MAX * 4);
+            m.verify_logits      = D((size_t)5 * (size_t)c.vocab);
             vk.clear_buffer(m.key_cache);
             vk.clear_buffer(m.value_cache);
             fprintf(stderr, "[MTP] state: KV %.2f MiB (Q4_0), rollback snapshots %.1f MiB VRAM (draft K=%d)\n",
@@ -2984,6 +3023,7 @@ static void free_transformer(Transformer36* t) {
             db(s.expert_gate_stage); db(s.expert_up_stage); db(s.expert_down_stage);
             db(s.defer_result);
             db(s.expert_gate_cache); db(s.expert_up_cache); db(s.expert_down_cache);
+            for (int bi = 0; bi < shd.cache_tier_count; ++bi) db(shd.cache_tiers[bi].pool);
             db(s.expert_vram_pool); db(s.expert_cache_map);
             db(s.b.x_hc); db(s.b.xb); db(s.b.tmp2048);
             db(s.b.hc_xn); db(s.b.hc_lo); db(s.b.hc_inject);
@@ -3010,7 +3050,7 @@ static void free_transformer(Transformer36* t) {
             destroy_dt36(w.sh_down); destroy_dt36(w.sh_select);
             db(m.enorm); db(m.hnorm); destroy_dt36(m.eh_proj);
             db(m.hc_head_norm); db(m.hc_head_down); db(m.hc_head_up);
-            db(m.key_cache); db(m.value_cache); db(m.eh_cat); db(m.x_hc_save); db(m.emb_tmp);
+            db(m.key_cache); db(m.value_cache); db(m.eh_cat); db(m.x_hc_save); db(m.emb_tmp); db(m.verify_tokens_host); db(m.verify_logits);
             m.enabled = false;
         }
         t->shards.clear();

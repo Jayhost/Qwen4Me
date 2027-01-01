@@ -216,6 +216,57 @@ static void gather_ple_embedding36(const Transformer36& t, int pos, float* dst) 
 // ----------------------------------------------------------------------------
 // Staged Expert Cache Management (Fixed Shared-Cache Ownership)
 
+#include "qwen4_cpu_experts.hpp"
+
+static const char* glsl_vec_add_36 = R"GLSL(
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Out { float y[]; };
+layout(std430, binding = 1) readonly buffer In { float x[]; };
+layout(push_constant) uniform PC { int n; int u0; int u1; int u2; };
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i < n) y[i] += x[i];
+}
+)GLSL";
+
+static inline int cpu_miss_mode36() {
+    const char* e = getenv("QWEN36_CPU_MISS");
+    if (!e || !*e) return 0;
+    if (strcmp(e, "auto") == 0 || strcmp(e, "adaptive") == 0) return 1;
+    int v = atoi(e);
+    return v < 0 ? 0 : (v > 2 ? 2 : v);
+}
+
+static inline bool cpu_miss_gate_ok36(const Shard36& shd, const Config36& c) {
+    const int m = cpu_miss_mode36();
+    if (m == 0) return false;
+    if (m == 2) return true;
+    const uint64_t tot = shd.cache_live_hits + shd.cache_live_misses;
+    if (tot < 64) return false;
+    const double miss_rate = (double)shd.cache_live_misses / (double)tot;
+    return (miss_rate * (double)c.experts_used) >= 6.0;
+}
+
+static inline bool cpu_miss_enabled36() {
+    return cpu_miss_mode36() != 0;
+}
+
+struct CpuMissScratch36 {
+    VulkanBuffer x_host, ids_host, w_host, out_host;
+    int dim = 0;
+    void ensure(int d) {
+        if (dim == d && x_host.handle) return;
+        dim = d;
+        x_host   = vk.create_gtt_buffer((VkDeviceSize)d * sizeof(float));
+        ids_host = vk.create_gtt_buffer(64);
+        w_host   = vk.create_gtt_buffer(64);
+        out_host = vk.create_gtt_buffer((VkDeviceSize)d * sizeof(float));
+    }
+};
+static CpuMissScratch36 g_cpu_miss_scratch;
+static CpuMissPool36 g_cpu_miss_pool;
+
 static void stage_active_experts36(Transformer36& t, Layer36& w, int layer, size_t si, bool trace) {
     auto& c = t.config;
     auto& shd = *t.shards[si];
@@ -382,7 +433,7 @@ static void flush_expert_cache_promotes36(Transformer36& t, size_t si) {
     auto& c = t.config;
     auto& shd = *t.shards[si];
     auto& s = shd.s;
-    if (shd.pending_promotes.empty() || !s.expert_vram_pool.handle || !s.expert_cache_map.handle) return;
+    if (shd.pending_promotes.empty() || shd.cache_tier_count == 0 || !s.expert_cache_map.handle) return;
     const VkDeviceSize map_bytes = (VkDeviceSize)(shd.cache_map_host.size() * sizeof(int32_t));
     const bool bulk_map = (shd.pending_promotes.size() > 32 && map_bytes > 0 && map_bytes <= 65536);
     if (!bulk_map) {
@@ -395,15 +446,15 @@ static void flush_expert_cache_promotes36(Transformer36& t, size_t si) {
     }
     for (const auto& p : shd.pending_promotes) {
         auto& w = t.weights.layer[(size_t)p.layer];
-        const auto& ct = shd.cache_tiers[w.cache_tier >= 0 ? w.cache_tier : 0];
+        auto& ct = shd.cache_tiers[w.cache_tier >= 0 ? w.cache_tier : 0];
         const VkDeviceSize dst_base = (VkDeviceSize)(ct.base_byte + (uint64_t)p.slot * (uint64_t)ct.slot_bytes);
-        vk.copy_buffer_recorded(w.expert_file, s.expert_vram_pool, (VkDeviceSize)w.exp_down.slice_bytes,
+        vk.copy_buffer_recorded(w.expert_file, ct.pool, (VkDeviceSize)w.exp_down.slice_bytes,
                                 (VkDeviceSize)(w.expert_tensor_off[0] + (uint64_t)p.eid * (uint64_t)w.exp_down.slice_bytes),
                                 dst_base + (VkDeviceSize)ct.off[0]);
-        vk.copy_buffer_recorded(w.expert_file, s.expert_vram_pool, (VkDeviceSize)w.exp_gate.slice_bytes,
+        vk.copy_buffer_recorded(w.expert_file, ct.pool, (VkDeviceSize)w.exp_gate.slice_bytes,
                                 (VkDeviceSize)(w.expert_tensor_off[1] + (uint64_t)p.eid * (uint64_t)w.exp_gate.slice_bytes),
                                 dst_base + (VkDeviceSize)ct.off[1]);
-        vk.copy_buffer_recorded(w.expert_file, s.expert_vram_pool, (VkDeviceSize)w.exp_up.slice_bytes,
+        vk.copy_buffer_recorded(w.expert_file, ct.pool, (VkDeviceSize)w.exp_up.slice_bytes,
                                 (VkDeviceSize)(w.expert_tensor_off[2] + (uint64_t)p.eid * (uint64_t)w.exp_up.slice_bytes),
                                 dst_base + (VkDeviceSize)ct.off[2]);
         if (!bulk_map) {
@@ -415,7 +466,9 @@ static void flush_expert_cache_promotes36(Transformer36& t, size_t si) {
     }
     if (bulk_map)
         vkCmdUpdateBuffer(vk.cmdBuf, s.expert_cache_map.handle, 0, map_bytes, shd.cache_map_host.data());
-    vk.transfer_to_compute_barrier({&s.expert_vram_pool, &s.expert_cache_map});
+    vk.transfer_to_compute_barrier({&s.expert_cache_map});
+    for (int bi = 0; bi < shd.cache_tier_count; ++bi)
+        if (shd.cache_tiers[bi].pool.handle) vk.transfer_to_compute_barrier({&shd.cache_tiers[bi].pool});
     shd.pending_promotes.clear();
 }
 
@@ -677,6 +730,51 @@ static void record_route_log_decode36(Transformer36& t, size_t si) {
     ++shd.sim_tokens;
 }
 
+struct PCMissPrune36 { int M; int top; int cmap_base; int min_keep; float thresh; };
+
+static const char* glsl_miss_prune = R"(
+#version 450
+layout(local_size_x=16) in;
+layout(set=0,binding=0) buffer IDS { int ids[]; };
+layout(set=0,binding=1) buffer RW  { float rw[]; };
+layout(set=0,binding=2) readonly buffer CMAP { int cmap[]; };
+layout(push_constant) uniform PC { int M; int top; int cmap_base; int min_keep; float thresh; };
+shared float sw[16];
+void main(){
+    int m = int(gl_WorkGroupID.x);
+    int k = int(gl_LocalInvocationID.x);
+    if(m >= M || k >= top) return;
+    int idx = m * top + k;
+    int eid = ids[idx];
+    float w = rw[idx];
+    if(k >= min_keep && eid >= 0 && cmap[cmap_base + eid] < 0 && w < thresh){
+        ids[idx] = -1;
+        w = 0.0;
+    }
+    sw[k] = w;
+    barrier();
+    float tot = 0.0;
+    for(int j = 0; j < top; ++j) tot += sw[j];
+    rw[idx] = (tot > 0.0) ? (w / tot) : 0.0;
+}
+)";
+
+static float miss_prune_thresh36() {
+    static const float v = []() {
+        const char* e = getenv("QWEN36_MISS_PRUNE");
+        return e ? std::max(0.0f, (float)atof(e)) : 0.0f;
+    }();
+    return v;
+}
+
+static int miss_prune_min_keep36() {
+    static const int v = []() {
+        const char* e = getenv("QWEN36_MISS_MIN_KEEP");
+        return e ? std::max(1, std::min(8, atoi(e))) : 4;
+    }();
+    return v;
+}
+
 static float* forward_shard36(Transformer36& t, size_t si, int token, int pos, bool need_logits,
                               int sample_mode, float sample_temp, uint32_t sample_seed,
                               bool batch, int boundary_row) {
@@ -892,6 +990,11 @@ static float* forward_shard36(Transformer36& t, size_t si, int token, int pos, b
         PC4 sm{c.shared_ff, 0, 0, 0};
         vk.dispatch_ds(p36_silu, dc.ds_sh_silu, &sm, sizeof(sm), (uint32_t)((c.shared_ff + 255) / 256), 1, 1);
         barrier36({&s.route_ids, &s.route_weights, &s.route_ids_real, &s.route_weights_real, &s.shared_gate});
+        if (w.dc.use_expert_cache && miss_prune_thresh36() > 0.0f) {
+            PCMissPrune36 mp{1, c.experts_used, l * c.experts, miss_prune_min_keep36(), miss_prune_thresh36()};
+            vk.dispatch(p36_miss_prune, {&s.route_ids, &s.route_weights, &s.expert_cache_map}, &mp, sizeof(mp), 1, 1, 1);
+            barrier36({&s.route_ids, &s.route_weights});
+        }
         if (hcProf) vk.profile_mark(PS_ROUTER);
 
         // 5. Routed experts + shared down
@@ -903,6 +1006,14 @@ static float* forward_shard36(Transformer36& t, size_t si, int token, int pos, b
             w.cache_host_hits++;
         }
 
+        if (dc.use_expert_cache && cpu_miss_gate_ok36(shd, c)) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                fprintf(stderr, "[cpu-miss-diag] l=%d mapped=%p gate_ty=%u up_ty=%u down_ty=%u\n",
+                        l, w.expert_file.mapped, w.exp_gate.type, w.exp_up.type, w.exp_down.type);
+            }
+        }
         if (w.expert_converted) {
             // Fused F16 gate+up+SiLU -> single dispatch, writes activated output to s.expert_gate.
             PC4 eg{0, c.expert_ff, c.dim, c.experts_used};
@@ -910,6 +1021,85 @@ static float* forward_shard36(Transformer36& t, size_t si, int token, int pos, b
             barrier36({&s.expert_gate});
             PC4 ed{0, c.dim, c.expert_ff, c.experts_used};
             vk.dispatch_ds(p36_exp_down_f16, dc.ds_exp_down_f16, &ed, sizeof(ed), exp_down_grp, 1, 1);
+        } else if (dc.use_expert_cache && cpu_miss_gate_ok36(shd, c) && w.expert_file.mapped &&
+                   cpu_miss_type_supported36(w.exp_gate.type) &&
+                   cpu_miss_type_supported36(w.exp_down.type) &&
+                   w.exp_gate.type == w.exp_up.type) {
+            const auto& ct = shd.cache_tiers[w.cache_tier];
+            g_cpu_miss_scratch.ensure(c.dim);
+            // 1. Copy ffn_in + route_ids + route_weights to host-cached scratch and submit GPU work so far
+            vk.compute_to_transfer_barrier(s.xb);
+            vk.compute_to_transfer_barrier(s.route_ids);
+            vk.compute_to_transfer_barrier(s.route_weights);
+            vk.copy_buffer_recorded(s.xb, g_cpu_miss_scratch.x_host, (VkDeviceSize)c.dim * sizeof(float), 0, 0);
+            vk.copy_buffer_recorded(s.route_ids, g_cpu_miss_scratch.ids_host, (VkDeviceSize)c.experts_used * sizeof(int), 0, 0);
+            vk.copy_buffer_recorded(s.route_weights, g_cpu_miss_scratch.w_host, (VkDeviceSize)c.experts_used * sizeof(float), 0, 0);
+            const bool was_rec = vk.recording;
+            if (was_rec) {
+                vk.end_commands();
+                ++vk.statSubmits;
+                VkSubmitInfo siA{};
+                siA.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                siA.commandBufferCount = 1;
+                siA.pCommandBuffers = &vk.cmdBuf;
+                VulkanCompute::check(vkQueueSubmit(vk.queue, 1, &siA, vk.fence), "vkQueueSubmit(cpu-miss-A)");
+                VulkanCompute::check(vkWaitForFences(vk.device, 1, &vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(cpu-miss-A)");
+                VulkanCompute::check(vkResetFences(vk.device, 1, &vk.fence), "vkResetFences(cpu-miss-A)");
+                vk.begin_commands();
+            }
+            const int* r_ids = reinterpret_cast<const int*>(g_cpu_miss_scratch.ids_host.mapped);
+            const float* r_w = reinterpret_cast<const float*>(g_cpu_miss_scratch.w_host.mapped);
+            CpuMissPool36::Job job{};
+            job.base = reinterpret_cast<const uint8_t*>(w.expert_file.mapped);
+            job.off_down = w.expert_tensor_off[0];
+            job.off_gate = w.expert_tensor_off[1];
+            job.off_up   = w.expert_tensor_off[2];
+            job.ty_gu    = w.exp_gate.type;
+            job.ty_down  = w.exp_down.type;
+            job.dim      = c.dim;
+            job.expert_ff = c.expert_ff;
+            job.x        = reinterpret_cast<const float*>(g_cpu_miss_scratch.x_host.mapped);
+            job.out      = reinterpret_cast<float*>(g_cpu_miss_scratch.out_host.mapped);
+            for (int k = 0; k < c.experts_used; ++k) {
+                const int eid = r_ids[k];
+                if (eid >= 0 && eid < c.experts && shd.cache_map_host[(size_t)(l * c.experts + eid)] < 0) {
+                    job.miss_eids[job.n_miss] = eid;
+                    job.miss_weights[job.n_miss] = r_w[k];
+                    ++job.n_miss;
+                }
+            }
+            // 2. Dispatch GPU VRAM-cached hits (negative slot_bytes skips misses)
+            const int sb_arg = (job.n_miss > 0) ? -(int)ct.slot_bytes : (int)ct.slot_bytes;
+            PCGuFusedC36 gf{(int)w.expert_tensor_off[1], (int)w.expert_tensor_off[2],
+                            c.expert_ff, c.dim, c.experts_used,
+                            l * c.experts, sb_arg,
+                            (int)(ct.base_byte + ct.off[1]), (int)(ct.base_byte + ct.off[2])};
+            vk.dispatch_ds(*dc.p_exp_gu_fused, dc.ds_exp_gu_fused, &gf, sizeof(gf), exp_gu_grp, 1, 1);
+            barrier36({&s.expert_gate});
+            PCDownC36 ed{down_base, c.dim, c.expert_ff, c.experts_used,
+                         l * c.experts, sb_arg, (int)(ct.base_byte + ct.off[0]), 0};
+            vk.dispatch_ds(*dc.p_exp_down, dc.ds_exp_down, &ed, sizeof(ed), exp_down_grp, 1, 1);
+            if (job.n_miss > 0) {
+                // Submit GPU hits asynchronously, run CPU AVX2 misses in parallel, then merge
+                if (was_rec) {
+                    vk.end_commands();
+                    ++vk.statSubmits;
+                    VkSubmitInfo siB{};
+                    siB.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                    siB.commandBufferCount = 1;
+                    siB.pCommandBuffers = &vk.cmdBuf;
+                    VulkanCompute::check(vkQueueSubmit(vk.queue, 1, &siB, vk.fence), "vkQueueSubmit(cpu-miss-B)");
+                }
+                g_cpu_miss_pool.execute(job);
+                if (was_rec) {
+                    VulkanCompute::check(vkWaitForFences(vk.device, 1, &vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(cpu-miss-B)");
+                    VulkanCompute::check(vkResetFences(vk.device, 1, &vk.fence), "vkResetFences(cpu-miss-B)");
+                    vk.begin_commands();
+                }
+                PC4 pa{c.dim, 0, 0, 0};
+                vk.dispatch(p36_vec_add, {&s.routed, &g_cpu_miss_scratch.out_host}, &pa, sizeof(pa),
+                            (uint32_t)((c.dim + 255) / 256), 1, 1);
+            }
         } else if (dc.use_expert_cache) {
             const auto& ct = shd.cache_tiers[w.cache_tier];
             PCGuFusedC36 gf{(int)w.expert_tensor_off[1], (int)w.expert_tensor_off[2],
@@ -1311,7 +1501,8 @@ static inline void gemm32_b36(DeviceTensor36& w, VulkanBuffer& x, VulkanBuffer& 
 static void forward_shard_batched36(Transformer36& t, size_t si, const int* tokens,
                                     int M, int pos0, bool tail_logits,
                                     int sample_mode, float sample_temp, uint32_t sample_seed,
-                                    bool async_submit = false) {
+                                    bool async_submit = false,
+                                    bool verify_all = false, const uint32_t* verify_seeds = nullptr) {
     auto& c = t.config;
     auto& shd = *t.shards[si];
     auto& s = shd.s;
@@ -1324,6 +1515,7 @@ static void forward_shard_batched36(Transformer36& t, size_t si, const int* toke
     const VkDeviceSize rowb = (VkDeviceSize)boundary_row_bytes36(c);
 
     vk.begin_commands();
+    if (verify_all) flush_expert_cache_promotes36(t, si);
 
     // 1. Token embedding or boundary handoff from previous shard
     if (si == 0) {
@@ -1378,8 +1570,10 @@ static void forward_shard_batched36(Transformer36& t, size_t si, const int* toke
                         {&bs.x_hc, &bs.ple_key, &bs.ple_val, &w.ple_norm_key, &w.ple_norm_query, &w.ple_norm_conv},
                         &pg, sizeof(pg), (uint32_t)c.hc_streams, (uint32_t)M, 1);
             barrier36({&bs.x_hc, &bs.ple_key});
-            PCPleConvB36 pc{w.ple_slot, c.dim * c.hc_streams, c.ple_conv_kernel, c.ple_ngram_size, M};
-            vk.dispatch(p36_ple_conv_add_b, {&bs.x_hc, &bs.ple_key, &s.ple_conv_state, &w.ple_conv1d},
+            const int save_m0_ple = (verify_all && M == 2 && t.mtp.enabled && s.snap_ple_conv_state.handle) ? 1 : 0;
+            VulkanBuffer* snap_ple = s.snap_ple_conv_state.handle ? &s.snap_ple_conv_state : &s.ple_conv_state;
+            PCPleConvB36 pc{w.ple_slot, c.dim * c.hc_streams, c.ple_conv_kernel, c.ple_ngram_size, M, save_m0_ple};
+            vk.dispatch(p36_ple_conv_add_b, {&bs.x_hc, &bs.ple_key, &s.ple_conv_state, &w.ple_conv1d, snap_ple},
                         &pc, sizeof(pc), (uint32_t)((c.dim * c.hc_streams + 255) / 256), 1, 1);
             barrier36({&bs.x_hc, &s.ple_conv_state});
         }
@@ -1418,8 +1612,11 @@ static void forward_shard_batched36(Transformer36& t, size_t si, const int* toke
             }
             barrier36({&bs.gdn_y});
 
-            PC4 pc{w.recur_slot, 8192, M, 12352};
-            vk.dispatch(p36_gdn_conv_b, {&bs.gdn_y, &s.conv_state, &w.conv}, &pc, sizeof(pc), (8192 + 255) / 256, 1, 1);
+            const int save_m0 = (verify_all && M == 2 && t.mtp.enabled && s.snap_conv_state.handle) ? 1 : 0;
+            VulkanBuffer* snap_conv = s.snap_conv_state.handle ? &s.snap_conv_state : &s.conv_state;
+            VulkanBuffer* snap_delta = s.snap_delta_state.handle ? &s.snap_delta_state : &s.delta_state;
+            PCGdnConvB36 pc{w.recur_slot, 8192, M, 12352, save_m0};
+            vk.dispatch(p36_gdn_conv_b, {&bs.gdn_y, &s.conv_state, &w.conv, snap_conv}, &pc, sizeof(pc), (8192 + 255) / 256, 1, 1);
             PC4 pp{32, M, 12352, 12288};
             vk.dispatch(p36_gdn_params_b, {&bs.gdn_y, &w.a, &w.dt}, &pp, sizeof(pp), (uint32_t)M, 1, 1);
             barrier36({&bs.gdn_y, &s.conv_state});
@@ -1428,8 +1625,8 @@ static void forward_shard_batched36(Transformer36& t, size_t si, const int* toke
             vk.dispatch(p36_gdn_qknorm_b, {&bs.gdn_y}, &qn, sizeof(qn), 16, (uint32_t)M, 1);
             barrier36({&bs.gdn_y});
 
-            PCGdnUpdB36 du{w.recur_slot, 32, 128, 16, M};
-            vk.dispatch(p36_gdn_delta_b, {&bs.core, &bs.gdn_y, &s.delta_state}, &du, sizeof(du), 128, 1, 1);
+            PCGdnUpdB36 du{w.recur_slot, 32, 128, 16, M, save_m0};
+            vk.dispatch(p36_gdn_delta_b, {&bs.core, &bs.gdn_y, &s.delta_state, snap_delta}, &du, sizeof(du), 128, 1, 1);
             barrier36({&bs.core, &s.delta_state});
 
             PCGdnNormB36 gn{32, 128, q4 ? 1 : 0, 12352, 8192};
@@ -1505,6 +1702,11 @@ static void forward_shard_batched36(Transformer36& t, size_t si, const int* toke
         vk.dispatch(p36_silu, {&bs.shared_gate, &bs.shared_up}, &sm, sizeof(sm),
                     (uint32_t)((M * c.shared_ff + 255) / 256), 1, 1);
         barrier36({&bs.route_ids, &bs.route_weights, &bs.shared_gate});
+        if (verify_all && w.dc.use_expert_cache && miss_prune_thresh36() > 0.0f) {
+            PCMissPrune36 mp{M, c.experts_used, l * c.experts, miss_prune_min_keep36(), miss_prune_thresh36()};
+            vk.dispatch(p36_miss_prune, {&bs.route_ids, &bs.route_weights, &s.expert_cache_map}, &mp, sizeof(mp), (uint32_t)M, 1, 1);
+            barrier36({&bs.route_ids, &bs.route_weights});
+        }
         if (w.dc.use_expert_cache && s.prefill_route_log.handle) {
             vk.compute_to_transfer_barrier(bs.route_ids);
             vk.copy_buffer_recorded(bs.route_ids, s.prefill_route_log,
@@ -1527,6 +1729,26 @@ static void forward_shard_batched36(Transformer36& t, size_t si, const int* toke
             PC4 ed{0, c.dim, c.expert_ff, c.experts_used};
             vk.dispatch(p36_exp_down_f16_b,
                         {&bs.routed_slots, &bs.expert_gate, &w.exp_down.b, &bs.moe_tiles, &bs.moe_items, &bs.route_weights},
+                        &ed, sizeof(ed), mat_groups36(c.dim), max_tiles, 1);
+        } else if (w.dc.use_expert_cache) {
+            const auto& ct = shd.cache_tiers[w.cache_tier];
+            const int gu_fused = expert_type_index36(w.exp_gate.type);
+            const int di = expert_type_index36(w.exp_down.type);
+            PCGuFusedC36 gf{(int)w.expert_tensor_off[1], (int)w.expert_tensor_off[2],
+                            c.expert_ff, c.dim, c.experts_used,
+                            l * c.experts, (int)ct.slot_bytes,
+                            (int)(ct.base_byte + ct.off[1]), (int)(ct.base_byte + ct.off[2])};
+            VulkanBuffer* bank_pool = &shd.cache_tiers[w.cache_tier].pool;
+            vk.dispatch(p36_exp_gu_fused_bc[gu_fused],
+                        {&bs.expert_gate, ffn_in, &w.expert_file, &bs.moe_tiles, &bs.moe_items,
+                         bank_pool, &s.expert_cache_map},
+                        &gf, sizeof(gf), mat_groups36(c.expert_ff), max_tiles, 1);
+            barrier36({&bs.expert_gate});
+            PCDownC36 ed{w.exp_down.base_byte, c.dim, c.expert_ff, c.experts_used,
+                         l * c.experts, (int)ct.slot_bytes, (int)(ct.base_byte + ct.off[0]), 0};
+            vk.dispatch(p36_exp_down_bc[di],
+                        {&bs.routed_slots, &bs.expert_gate, &w.exp_down.b, &bs.moe_tiles, &bs.moe_items, &bs.route_weights,
+                         bank_pool, &s.expert_cache_map},
                         &ed, sizeof(ed), mat_groups36(c.dim), max_tiles, 1);
         } else {
             const int gu_fused = (w.exp_gate.type == w.exp_up.type) ? expert_type_index36(w.exp_gate.type) : -1;
@@ -1580,8 +1802,41 @@ static void forward_shard_batched36(Transformer36& t, size_t si, const int* toke
         return;
     }
 
-    // Final shard: only compute head + LM head + sampling for the LAST token (m = M - 1).
-    if (tail_logits) {
+    // Final shard: compute head + LM head + sampling for all M positions (verify_all) or tail only.
+    if (verify_all && t.mtp.enabled && M <= 5) {
+        // Batched head collapse + single-pass M-token lm_head
+        PC4 hn{c.dim, c.hc_streams, M, 0};
+        vk.dispatch(p36_hc_norm_b, {&bs.x_hc, &shd.hc_head_norm, &bs.hc_xn},
+                    &hn, sizeof(hn), (uint32_t)c.hc_streams, (uint32_t)M, 1);
+        barrier36({&bs.hc_xn});
+        PCHCLoB36 hl{256, c.dim * c.hc_streams, 256, 1.0f / float(c.hc_streams), M};
+        vk.dispatch(shd.hc_head_w16 ? p36_hc_lo16_b : p36_hc_lo_b,
+                    {&bs.hc_xn, &shd.hc_head_down, &bs.hc_lo},
+                    &hl, sizeof(hl), mat_groups36(256), gy8, 1);
+        barrier36({&bs.hc_lo});
+        PCHCGmB36 hm{c.dim, 256, 0, c.hc_streams, M};
+        vk.dispatch(shd.hc_head_w16 ? p36_hc_gm16_b : p36_hc_gm_b,
+                    {&bs.hc_xn, &shd.hc_head_up, &bs.hc_lo, &bs.xb, &bs.hc_inject},
+                    &hm, sizeof(hm), (uint32_t)c.dim, gy8, 1);
+        barrier36({&bs.xb});
+        gemm16_b36(shd.output, bs.xb, t.mtp.verify_logits, M, 0, 0, c.vocab);
+        barrier36({&t.mtp.verify_logits});
+        const int groups = (c.vocab + 255) / 256;
+        PCGumbelFinal36 gf{groups, 0, 0, 0};
+        for (int mi = 0; mi < M; ++mi) {
+            VulkanBuffer lg_view = vk.descriptor_view(
+                t.mtp.verify_logits, (VkDeviceSize)((size_t)mi * (size_t)c.vocab * sizeof(float)),
+                (VkDeviceSize)((size_t)c.vocab * sizeof(float)));
+            const uint32_t sd = verify_seeds ? verify_seeds[mi] : sample_seed;
+            PCGumbel36 gp{c.vocab, 1.0f, sd, 0};
+            vk.dispatch(pipe_gumbel_partial, {&lg_view, &s.cand, &s.out_token}, &gp, sizeof(gp), (uint32_t)groups, 1, 1);
+            barrier36({&s.cand});
+            vk.dispatch_ds(pipe_gumbel_final, sdc.ds_gumbel_final, &gf, sizeof(gf), 1, 1, 1);
+            vk.compute_to_transfer_barrier(s.out_token);
+            vk.copy_buffer_recorded(s.out_token, t.mtp.verify_tokens_host, 4, 0, (VkDeviceSize)(mi * 4));
+        }
+        vk.transfer_to_host_barrier(t.mtp.verify_tokens_host);
+    } else if (tail_logits) {
         vk.compute_to_transfer_barrier(bs.x_hc);
         vk.copy_buffer_recorded(bs.x_hc, s.x_hc, rowb, (VkDeviceSize)(M - 1) * rowb, 0);
         vk.transfer_to_compute_barrier({&s.x_hc});
@@ -1635,7 +1890,7 @@ static void forward_shard_batched36(Transformer36& t, size_t si, const int* toke
     if (async_submit) vk.submit_async();
     else {
         vk.submit_and_wait();
-        if (s.prefill_route_log.handle) seed_expert_cache_prefill36(t, si, M, tail_logits);
+        if (!verify_all && s.prefill_route_log.handle) seed_expert_cache_prefill36(t, si, M, tail_logits);
     }
 }
 
@@ -2040,6 +2295,166 @@ static void prefill_mtp_chunk36(Transformer36& t, const int* tokens, int M, int 
     g_mtp_prefill_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+static void snapshot_recurrent_state36(Transformer36& t) {
+    auto& shd = *t.shards[(size_t)t.mtp.shard];
+    auto& s = shd.s;
+    switch_device36((size_t)t.mtp.shard);
+    vk.begin_commands();
+    vk.copy_buffer_recorded(s.conv_state, s.snap_conv_state, s.conv_state.size, 0, 0);
+    vk.copy_buffer_recorded(s.delta_state, s.snap_delta_state, s.delta_state.size, 0, 0);
+    if (s.ple_conv_state.handle && s.snap_ple_conv_state.handle)
+        vk.copy_buffer_recorded(s.ple_conv_state, s.snap_ple_conv_state, s.ple_conv_state.size, 0, 0);
+    vk.transfer_to_compute_barrier({&s.snap_conv_state, &s.snap_delta_state});
+    vk.end_commands();
+    vk.submit_and_wait();
+}
+
+static void restore_recurrent_state36(Transformer36& t) {
+    auto& shd = *t.shards[(size_t)t.mtp.shard];
+    auto& s = shd.s;
+    switch_device36((size_t)t.mtp.shard);
+    vk.begin_commands();
+    vk.copy_buffer_recorded(s.snap_conv_state, s.conv_state, s.conv_state.size, 0, 0);
+    vk.copy_buffer_recorded(s.snap_delta_state, s.delta_state, s.delta_state.size, 0, 0);
+    if (s.ple_conv_state.handle && s.snap_ple_conv_state.handle)
+        vk.copy_buffer_recorded(s.snap_ple_conv_state, s.ple_conv_state, s.ple_conv_state.size, 0, 0);
+    vk.transfer_to_compute_barrier({&s.conv_state, &s.delta_state});
+    vk.end_commands();
+    vk.submit_and_wait();
+}
+
+static void update_expert_cache_verify36(Transformer36& t, size_t si, int n_accepted_tokens) {
+    auto& c = t.config;
+    auto& shd = *t.shards[si];
+    if (shd.cache_slots == 0 || shd.cache_map_host.empty() || !shd.s.prefill_route_log.mapped || n_accepted_tokens <= 0) return;
+    static const uint32_t min_hits = []() {
+        const char* e = getenv("QWEN36_CACHE_MIN_HITS");
+        return (uint32_t)std::max(1, e ? atoi(e) : 2);
+    }();
+    const uint8_t* base = static_cast<const uint8_t*>(shd.s.prefill_route_log.mapped);
+    struct Cand { int layer; int eid; int key; uint32_t freq; int tier; };
+    std::vector<Cand> cands;
+    cands.reserve(256);
+    for (int mi = 0; mi < n_accepted_tokens; ++mi) {
+        uint64_t tok_hits = 0, tok_total = 0;
+        for (int l = shd.layer_begin; l < shd.layer_end; ++l) {
+            const auto& w = t.weights.layer[(size_t)l];
+            if (!w.dc.use_expert_cache) continue;
+            const int ti = w.cache_tier;
+            auto& ct = shd.cache_tiers[ti];
+            const int* ids = reinterpret_cast<const int*>(base + (size_t)(l - shd.layer_begin) * shd.prefill_log_stride)
+                           + mi * c.experts_used;
+            for (int k = 0; k < c.experts_used; ++k) {
+                const int eid = ids[k];
+                if (eid < 0 || eid >= c.experts) continue;
+                const int key = l * c.experts + eid;
+                ++shd.cache_tick;
+                ++tok_total;
+                const uint32_t f = ++shd.cache_freq[(size_t)key];
+                const int32_t cur_slot = shd.cache_map_host[(size_t)key];
+                if (cur_slot >= 0) {
+                    ct.slot_tick[(size_t)cur_slot] = shd.cache_tick;
+                    ++shd.cache_live_hits;
+                    ++tok_hits;
+                } else {
+                    ++shd.cache_live_misses;
+                    const uint32_t req = (ct.used < ct.slots) ? 1u : min_hits;
+                    if (f >= req) cands.push_back({l, eid, key, f, ti});
+                }
+            }
+        }
+        shd.cache_live_last_hits = tok_hits;
+        shd.cache_live_last_total = tok_total;
+        ++shd.cache_live_tokens;
+        if ((shd.cache_live_tokens & 127ull) == 0) {
+            for (uint32_t& f : shd.cache_freq) if (f > 1) f = (f + 1u) >> 1;
+        }
+    }
+    if (!cands.empty()) {
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            return (a.freq != b.freq) ? (a.freq > b.freq) : (a.key < b.key);
+        });
+        const int cap = 6 * n_accepted_tokens;
+        int promoted = 0;
+        for (const Cand& cd : cands) {
+            if (promoted >= cap) break;
+            if (shd.cache_map_host[(size_t)cd.key] >= 0) continue;
+            auto& ct = shd.cache_tiers[cd.tier];
+            int slot = -1, old_key = -1;
+            if (ct.used < ct.slots) {
+                slot = (int)ct.used++;
+                ++shd.cache_used;
+            } else {
+                size_t victim = 0; uint32_t vfreq = UINT32_MAX; uint64_t vtick = UINT64_MAX;
+                for (size_t s_i = 0; s_i < ct.slots; ++s_i) {
+                    const int32_t vkey = ct.slot_key[s_i];
+                    const uint32_t vf = (vkey >= 0) ? shd.cache_freq[(size_t)vkey] : 0u;
+                    const uint64_t vt = ct.slot_tick[s_i];
+                    if (vf < vfreq || (vf == vfreq && vt < vtick)) { vfreq = vf; vtick = vt; victim = s_i; }
+                }
+                if (cd.freq <= vfreq) continue;
+                slot = (int)victim;
+                old_key = ct.slot_key[victim];
+                if (old_key >= 0) shd.cache_map_host[(size_t)old_key] = -1;
+                ++shd.cache_evictions;
+            }
+            shd.cache_map_host[(size_t)cd.key] = slot;
+            ct.slot_key[(size_t)slot] = cd.key;
+            ct.slot_tick[(size_t)slot] = shd.cache_tick;
+            shd.pending_promotes.push_back({cd.layer, cd.eid, slot, old_key});
+            ++shd.cache_promotions;
+            ++promoted;
+        }
+    }
+}
+
+// Catch up MTP KV for accepted draft tokens (no logits), then draft K tokens from bs.x_hc[n_accept].
+static void mtp_catchup_and_draft36(Transformer36& t, const int* accepted_drafts, int n_accept,
+                                    int next_root, int pos_after_accept, int K,
+                                    int* out_drafts, double* ms_out = nullptr) {
+    auto& m   = t.mtp;
+    auto& shd = *t.shards[(size_t)m.shard];
+    auto& s   = shd.s;
+    auto& bs  = s.b;
+    switch_device36((size_t)m.shard);
+    const VkDeviceSize rowb = (VkDeviceSize)boundary_row_bytes36(t.config);
+    auto t0 = std::chrono::steady_clock::now();
+    const int base_pos = pos_after_accept - 1 - n_accept;
+    // 1. Fill MTP KV for accepted draft tokens (no logits, 1 submit)
+    if (n_accept > 0) {
+        vk.begin_commands();
+        for (int j = 0; j < n_accept; ++j) {
+            vk.copy_buffer_recorded(bs.x_hc, m.x_hc_save, rowb, (VkDeviceSize)((size_t)j * rowb), 0);
+            vk.transfer_to_compute_barrier({&m.x_hc_save});
+            record_mtp_step36(t, accepted_drafts[j], base_pos + j, false);
+            vk.compute_to_transfer_barrier(m.x_hc_save);
+        }
+        vk.copy_buffer_recorded(bs.x_hc, m.x_hc_save, rowb, (VkDeviceSize)((size_t)n_accept * rowb), 0);
+        vk.transfer_to_compute_barrier({&m.x_hc_save});
+        record_mtp_step36(t, next_root, pos_after_accept - 1, true);
+        vk.end_commands();
+        vk.submit_and_wait();
+        out_drafts[0] = *(volatile int*)s.out_token.mapped;
+    } else {
+        vk.begin_commands();
+        vk.copy_buffer_recorded(bs.x_hc, m.x_hc_save, rowb, 0, 0);
+        vk.transfer_to_compute_barrier({&m.x_hc_save});
+        record_mtp_step36(t, next_root, pos_after_accept - 1, true);
+        vk.end_commands();
+        vk.submit_and_wait();
+        out_drafts[0] = *(volatile int*)s.out_token.mapped;
+    }
+    // 2. Autoregressive multi-step drafts (K > 1)
+    for (int j = 1; j < K; ++j) {
+        if (out_drafts[j - 1] < 0 || is_stop_token(out_drafts[j - 1]) || pos_after_accept - 1 + j >= t.config.seq_len) {
+            for (int r = j; r < K; ++r) out_drafts[r] = -1;
+            break;
+        }
+        out_drafts[j] = forward_mtp_step36(t, out_drafts[j - 1], pos_after_accept - 1 + j, false, true);
+    }
+    if (ms_out) *ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
 static int forward_prefill36(Transformer36& t, const int* tokens, int n, int pos0, float temp, uint32_t seed, bool compute_tail_logits) {
     if (n < 1) throw std::runtime_error("forward_prefill36 requires >= 1 token");
     const double ple_ms0 = g_prefill_ple_ms, gpu_ms0 = g_prefill_gpu_ms;
@@ -2327,17 +2742,128 @@ static double generate(Transformer* transformer, Tokenizer* tokenizer, Sampler* 
     const bool traceLogits = getenv("QWEN36_LOGIT_TRACE") != nullptr;
     std::vector<float> traceBuf;
 
+    const bool mtp_shadow_mode = getenv("QWEN36_MTP_SHADOW") && atoi(getenv("QWEN36_MTP_SHADOW")) != 0;
+    const bool mtp_live = transformer->mtp.enabled && !mtp_shadow_mode && sampler->temperature == 0.0f && transformer->shards.size() == 1;
     int mtp_pred = -1;
     uint64_t mtp_shadow_hits = 0, mtp_shadow_total = 0, mtp_steps = 0;
-    double mtp_draft_ms = 0.0;
+    double mtp_draft_ms = 0.0, mtp_verify_ms = 0.0, mtp_rollback_ms = 0.0;
     const bool mtp_verbose = getenv("QWEN36_MTP_VERBOSE") && atoi(getenv("QWEN36_MTP_VERBOSE")) != 0;
-    if (transformer->mtp.enabled && cache_pos > 0 && !is_stop_token(root)) {
+    auto gen_start = std::chrono::high_resolution_clock::now();
+    if (mtp_live && cache_pos > 0 && !is_stop_token(root) && emitted < max_new_tokens) {
+        const int K_cfg = std::min(4, std::max(1, transformer->config.mtp_draft_k));
+        int drafts[4] = {-1, -1, -1, -1};
+        double dms = 0.0;
+        drafts[0] = forward_mtp_step36(*transformer, root, cache_pos - 1, true, true, &dms);
+        for (int j = 1; j < K_cfg; ++j) {
+            if (drafts[j - 1] < 0 || is_stop_token(drafts[j - 1]) || cache_pos - 1 + j >= transformer->config.seq_len) break;
+            double dms2 = 0.0;
+            drafts[j] = forward_mtp_step36(*transformer, drafts[j - 1], cache_pos - 1 + j, false, true, &dms2);
+            dms += dms2;
+        }
+        mtp_draft_ms += dms;
+        ++mtp_steps;
+        while (emitted < max_new_tokens) {
+            if (is_stop_token(root) || cache_pos >= transformer->config.seq_len) break;
+            char* s = decode_token_id(root); printf("%s", s); fflush(stdout); free(s);
+            emitted++;
+            if (emitted >= max_new_tokens) {
+                forward_sample(transformer, root, cache_pos, sampler->temperature, random_u32(&sampler->rng_state));
+                cache_pos++; root = sample_current(transformer, sampler);
+                break;
+            }
+            int K = 0;
+            while (K < K_cfg && drafts[K] >= 0 && !is_stop_token(drafts[K]) &&
+                   cache_pos + 1 + K < transformer->config.seq_len && emitted + K < max_new_tokens) {
+                ++K;
+            }
+            if (K == 0) {
+                forward_sample(transformer, root, cache_pos, sampler->temperature, random_u32(&sampler->rng_state));
+                cache_pos++; root = sample_current(transformer, sampler);
+                if (!is_stop_token(root) && cache_pos < transformer->config.seq_len) {
+                    double d2 = 0.0;
+                    drafts[0] = forward_mtp_step36(*transformer, root, cache_pos - 1, false, true, &d2);
+                    for (int j = 1; j < K_cfg; ++j) drafts[j] = -1;
+                    mtp_draft_ms += d2; ++mtp_steps;
+                }
+                continue;
+            }
+            int vtoks[5];
+            vtoks[0] = root;
+            for (int j = 0; j < K; ++j) vtoks[1 + j] = drafts[j];
+            const int M = 1 + K;
+            for (int i = 0; i < M; ++i) record_token_history36(*transformer, cache_pos + i, vtoks[i]);
+            auto& shd = *transformer->shards[0];
+            if (shd.ple_layers > 0) {
+                float* dst = static_cast<float*>(shd.ple_emb_host.mapped);
+                for (int i = 0; i < M; ++i)
+                    gather_ple_embedding36(*transformer, cache_pos + i, dst + (size_t)i * (size_t)transformer->config.ple_dim);
+            }
+            auto tv0 = std::chrono::steady_clock::now();
+            if (M > 2) snapshot_recurrent_state36(*transformer);
+            switch_device36(0);
+            forward_shard_batched36(*transformer, 0, vtoks, M, cache_pos, false, 1, 0.0f, 0u, false, true, nullptr);
+            mtp_verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            const int* vout = static_cast<const int*>(transformer->mtp.verify_tokens_host.mapped);
+            int n_accept = 0;
+            while (n_accept < K && vout[n_accept] == drafts[n_accept]) ++n_accept;
+            const int next_root = vout[n_accept];
+            mtp_shadow_hits += (uint64_t)n_accept;
+            mtp_shadow_total += (uint64_t)K;
+            for (int j = 0; j < n_accept; ++j) {
+                char* ds = decode_token_id(drafts[j]); printf("%s", ds); fflush(stdout); free(ds);
+                emitted++;
+            }
+            update_expert_cache_verify36(*transformer, 0, n_accept + 1);
+            const int new_pos = cache_pos + n_accept + 1;
+            if (n_accept < K) {
+                auto tr0 = std::chrono::steady_clock::now();
+                restore_recurrent_state36(*transformer);
+                if (M > 2) {
+                    if (n_accept == 0) {
+                        forward_shard36(*transformer, 0, vtoks[0], cache_pos, false, 0, 0.0f, 0u, false, 0);
+                        const VkDeviceSize rowb = (VkDeviceSize)boundary_row_bytes36(transformer->config);
+                        vk.begin_commands();
+                        vk.copy_buffer_recorded(shd.s.x_hc, shd.s.b.x_hc, rowb, 0, 0);
+                        vk.transfer_to_compute_barrier({&shd.s.b.x_hc});
+                        vk.end_commands();
+                        vk.submit_and_wait();
+                    } else {
+                        forward_shard_batched36(*transformer, 0, vtoks, n_accept + 1, cache_pos, false, 0, 0.0f, 0u, false, false, nullptr);
+                    }
+                }
+                mtp_rollback_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+            }
+            cache_pos = new_pos;
+            root = next_root;
+            forward_iters++;
+            if (emitted < max_new_tokens && !is_stop_token(root) && cache_pos < transformer->config.seq_len) {
+                double d2 = 0.0;
+                mtp_catchup_and_draft36(*transformer, drafts, n_accept, root, cache_pos, K_cfg, drafts, &d2);
+                mtp_draft_ms += d2;
+                ++mtp_steps;
+            }
+        }
+        double gen_elapsed = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - gen_start).count();
+        printf("\n");
+        double tps = emitted > 0 ? emitted / std::max(gen_elapsed, 1e-9) : 0.0;
+        if (emitted > 0) printf("[Speed: %.2f tokens/sec, %d tokens]\n", tps, emitted);
+        fprintf(stderr, "[MTP] accepted=%llu/%llu (%.1f%%), avg_accept=%.2f tok/step | draft=%.1fms verify=%.1fms rollback=%.1fms prefill_mtp=%.1fms\n",
+                (unsigned long long)mtp_shadow_hits, (unsigned long long)mtp_shadow_total,
+                mtp_shadow_total ? (100.0 * (double)mtp_shadow_hits / (double)mtp_shadow_total) : 0.0,
+                forward_iters ? ((double)emitted / (double)forward_iters) : 0.0,
+                mtp_draft_ms, mtp_verify_ms, mtp_rollback_ms, g_mtp_prefill_ms);
+        g_mtp_prefill_ms = 0.0;
+        for (auto& d : g_devices36) d->profile_report();
+        *current_pos_ptr = cache_pos;
+        *root_ptr = root;
+        return tps;
+    }
+    if (transformer->mtp.enabled && mtp_shadow_mode && cache_pos > 0 && !is_stop_token(root)) {
         double dms = 0.0;
         mtp_pred = forward_mtp_step36(*transformer, root, cache_pos - 1, true, true, &dms);
         mtp_draft_ms += dms;
         ++mtp_steps;
     }
-    auto gen_start = std::chrono::high_resolution_clock::now();
     while (emitted < max_new_tokens) {
         if (is_stop_token(root) || cache_pos >= transformer->config.seq_len) break;
         char* s = decode_token_id(root); printf("%s", s); fflush(stdout); free(s);
@@ -2508,6 +3034,8 @@ static void build_pipelines36(VulkanCompute& v, Pipes36& p, const std::string& t
     p.delta      = create_pipeline_shared36(v, glsl_gdn_update, 16, 5, 0, "p36_delta");
     p.gnorm      = create_pipeline_shared36(v, glsl_gdn_norm_gate, 16, 4, 0, "p36_gnorm");
     p.top8       = create_pipeline_shared36(v, glsl_top8, 16, 5, 0, "p36_top8");
+    p.miss_prune = create_pipeline_shared36(v, glsl_miss_prune, sizeof(PCMissPrune36), 3, 0, "p36_miss_prune");
+    p.vec_add    = create_pipeline_shared36(v, glsl_vec_add_36, 16, 2, 0, "p36_vec_add");
     p.silu       = create_pipeline_shared36(v, glsl_silu_mul, 16, 2, 0, "p36_silu");
 
     p.hc_norm         = create_pipeline_shared36(v, glsl_hc_norm, sizeof(PCHCNorm36), 3, 0, "p36_hc_norm");
@@ -2600,16 +3128,16 @@ static void build_pipelines36(VulkanCompute& v, Pipes36& p, const std::string& t
     p.hc_finish_b       = create_pipeline_shared36(v, glsl_hc_finish_batched, sizeof(PCHCFinishB36), 5, 0, "p36_hc_finish_b");
     p.gdn_conv_qknorm   = create_pipeline_shared36(v, glsl_gdn_conv_qknorm_64wg, 16, 3, 0, "p36_gdn_conv_qknorm");
     p.gdn_conv_qknorm_b = create_pipeline_shared36(v, glsl_gdn_conv_qknorm_batched, 16, 3, 0, "p36_gdn_conv_qknorm_b");
-    p.gdn_conv_b        = create_pipeline_shared36(v, glsl_gdn_conv_batched, 16, 3, 0, "p36_gdn_conv_b");
+    p.gdn_conv_b        = create_pipeline_shared36(v, glsl_gdn_conv_batched, sizeof(PCGdnConvB36), 4, 0, "p36_gdn_conv_b");
     p.gdn_qknorm_b      = create_pipeline_shared36(v, glsl_gdn_qk_norm_batched, 16, 1, 0, "p36_gdn_qknorm_b");
     p.gdn_params_b      = create_pipeline_shared36(v, glsl_gdn_params_batched, 16, 3, 0, "p36_gdn_params_b");
-    p.gdn_delta_b       = create_pipeline_shared36(v, glsl_gdn_update_batched, sizeof(PCGdnUpdB36), 3, 0, "p36_gdn_delta_b");
+    p.gdn_delta_b       = create_pipeline_shared36(v, glsl_gdn_update_batched, sizeof(PCGdnUpdB36), 4, 0, "p36_gdn_delta_b");
     p.gdn_gnorm_b       = create_pipeline_shared36(v, glsl_gdn_norm_gate_batched, sizeof(PCGdnNormB36), 4, 0, "p36_gdn_gnorm_b");
     p.attn_prep_b       = create_pipeline_shared36(v, glsl_full_attn_prep_batched, sizeof(PCPrep36), 8, 0, "p36_attn_prep_b");
     p.attn_causal_b     = create_pipeline_shared36(v, glsl_full_attn_causal_batched, sizeof(PCAttnCausB36), 5, 0, "p36_attn_causal_b");
     p.top8_b            = create_pipeline_shared36(v, glsl_top8_batched, 16, 3, 0, "p36_top8_b");
     p.ple_gate_norm_b   = create_pipeline_shared36(v, glsl_ple_gate_norm_batched, 16, 6, 0, "p36_ple_gate_norm_b");
-    p.ple_conv_add_b    = create_pipeline_shared36(v, glsl_ple_conv_add_batched, sizeof(PCPleConvB36), 4, 0, "p36_ple_conv_add_b");
+    p.ple_conv_add_b    = create_pipeline_shared36(v, glsl_ple_conv_add_batched, sizeof(PCPleConvB36), 5, 0, "p36_ple_conv_add_b");
     p.moe_group_b       = create_pipeline_shared36(v, glsl_moe_group, sizeof(PCMoeGrp36), 3, 0, "p36_moe_group_b");
     p.exp_gu_f16_b      = create_pipeline_shared36(v, glsl_gemm_expert_gu_f16_batched, 16, 6, sg32, "p36_exp_gu_f16_b");
     p.exp_down_f16_b    = create_pipeline_shared36(v, glsl_gemm_expert_down_f16_batched, 16, 6, sg32, "p36_exp_down_f16_b");
@@ -2620,12 +3148,16 @@ static void build_pipelines36(VulkanCompute& v, Pipes36& p, const std::string& t
     p.embedq_b[i] = create_pipeline_shared36(v, eb, 16, 3, 0, "p36_embedq_b", i);
 }
     for (int i = 0; i < expert_type_count; ++i) {
-        std::string gf = build_unified_quant_batch_shader36(tables, glsl_gemm_expert_gu_fused_body, expert_types36[i], true, 2);
-        std::string gu = build_unified_quant_batch_shader36(tables, glsl_gemm_expert_gu_body,       expert_types36[i], true, 2);
-        std::string dn = build_unified_quant_batch_shader36(tables, glsl_gemm_expert_down_body,     expert_types36[i], true, 2);
-        p.exp_gu_fused_b[i] = create_pipeline_shared36(v, gf, sizeof(PCExpGuB36), 5, sg32, "p36_exp_gu_fused_b", i);
-        p.exp_gu_b[i]       = create_pipeline_shared36(v, gu, sizeof(PCExpDnB36), 5, sg32, "p36_exp_gu_b", i);
-        p.exp_down_b[i]     = create_pipeline_shared36(v, dn, sizeof(PCExpDnB36), 6, sg32, "p36_exp_down_b", i);
+        std::string gf  = build_unified_quant_batch_shader36(tables, glsl_gemm_expert_gu_fused_body,   expert_types36[i], true, 2);
+        std::string gfc = build_unified_quant_batch_shader36(tables, glsl_gemm_expert_gu_fused_c_body, expert_types36[i], true, 2, 5, 6);
+        std::string gu  = build_unified_quant_batch_shader36(tables, glsl_gemm_expert_gu_body,         expert_types36[i], true, 2);
+        std::string dn  = build_unified_quant_batch_shader36(tables, glsl_gemm_expert_down_body,       expert_types36[i], true, 2);
+        std::string dnc = build_unified_quant_batch_shader36(tables, glsl_gemm_expert_down_c_body,     expert_types36[i], true, 2, 6, 7);
+        p.exp_gu_fused_b[i]  = create_pipeline_shared36(v, gf,  sizeof(PCExpGuB36),   5, sg32, "p36_exp_gu_fused_b", i);
+        p.exp_gu_fused_bc[i] = create_pipeline_shared36(v, gfc, sizeof(PCGuFusedC36), 7, sg32, "p36_exp_gu_fused_bc", i);
+        p.exp_gu_b[i]        = create_pipeline_shared36(v, gu,  sizeof(PCExpDnB36),   5, sg32, "p36_exp_gu_b", i);
+        p.exp_down_b[i]      = create_pipeline_shared36(v, dn,  sizeof(PCExpDnB36),   6, sg32, "p36_exp_down_b", i);
+        p.exp_down_bc[i]     = create_pipeline_shared36(v, dnc, sizeof(PCDownC36),    8, sg32, "p36_exp_down_bc", i);
     }
 }
 
