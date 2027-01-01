@@ -8,3 +8,5 @@ QWEN36_CPU_MISS=1 QWEN36_NO_STAGED=1 \
   -q 1 -e auto -c 32000 -t 0.0 --serve --host 0.0.0.0 --port 8080
 
   which requires changing the GTT budget in Linux to 12gb+ 
+
+. build.sh on linux to build. Cygwin on windows should be fine. I will add batch script. 
