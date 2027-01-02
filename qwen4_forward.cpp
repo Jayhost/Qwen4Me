@@ -3311,7 +3311,7 @@ int main(int argc, char* argv[]) {
             std::string model_id = checkpoint_path;
             size_t sl = model_id.find_last_of("/\\");
             if (sl != std::string::npos) model_id = model_id.substr(sl + 1);
-            int srv_max_tok = max_tokens_explicit ? max_new_tokens : std::min(transformer.config.seq_len, 4096);
+            int srv_max_tok = max_tokens_explicit ? max_new_tokens : std::min(transformer.config.seq_len, 16384);
             qwen4_srv::run_openai_server(transformer, tokenizer, sampler, serve_host, serve_port, model_id, srv_max_tok);
         } else if (chat_mode) {
             chat(&transformer, &tokenizer, &sampler, max_new_tokens);
